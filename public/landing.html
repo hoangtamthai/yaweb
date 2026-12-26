@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>{{DISPLAY_NAME}} — OpenAgentWeb</title>
+  <meta name="description"
+    content="Yet Another Web (OpenAgentWeb). Open-source action index for the web compiling websites into versioned, typed, verifiable actions over MCP and REST." />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+
+<body>
+  <div class="container">
+    <!-- Title (yastream signature corner-square frame) -->
+    <header id="title">
+      <div style="display: flex; justify-content: center;">
+        <div style="position: relative; width: fit-content;">
+          <div
+            style="background-color: var(--foreground); z-index: 1; position: absolute; width: 46px; height: 46px; top: -10px; left: -10px;">
+          </div>
+          <h1>{{DISPLAY_NAME}}</h1>
+          <div
+            style="background-color: var(--foreground); position: absolute; width: 46px; height: 46px; bottom: -10px; right: -10px;">
+          </div>
+        </div>
+      </div>
+      <h2>Yet Another Web</h2>
+      <h3 id="versionTag" style="cursor: pointer; text-decoration: underline dotted;">v{{VERSION}}</h3>
+      <p>An open-source <b>action index for the web</b> (OpenAgentWeb) backed by local-first SQLite WAL mode. Compiles
+        websites into versioned, typed, verifiable actions exposed over <b>MCP</b> and <b>REST</b>.</p>
+    </header>
+
+    <!-- Transport & Client Config -->
+    <section class="configure">
+      <h3 class="configure-type">Agent Connection Mode</h3>
+      <div class="radio-group">
+        <label class="radio-card">
+          <input type="radio" name="transport" value="http" checked />
+          <span class="card-content">Streamable HTTP<br />MCP (/mcp)</span>
+        </label>
+        <label class="radio-card">
+          <input type="radio" name="transport" value="stdio" />
+          <span class="card-content">Stdio MCP<br />CLI Config</span>
+        </label>
+        <label class="radio-card">
+          <input type="radio" name="transport" value="rest" />
+          <span class="card-content">REST API<br />cURL Snippet</span>
+        </label>
+      </div>
+
+      <div class="config-item">
+        <label for="includeIdempotency">Include idempotency header on writes</label>
+        <input type="checkbox" class="switch" id="includeIdempotency" checked />
+      </div>
+      <div class="config-item">
+        <label for="includeApproval">Include approval token for write_irreversible</label>
+        <input type="checkbox" class="switch" id="includeApproval" />
+      </div>
+
+      <div class="manifest-container">
+        <code class="manifest-url" id="endpointSnippet"></code>
+        <button type="button" id="copyBtn" class="copy-btn">Copy</button>
+      </div>
+    </section>
+
+    <!-- Live Published Actions -->
+    <section class="configure">
+      <h3 class="configure-type">Published Actions Index</h3>
+      <div id="actionList" class="action-list">
+        <p style="color: var(--secondary-foreground); text-align: left;">Loading indexed actions...</p>
+      </div>
+    </section>
+
+    <!-- Quick Links -->
+    <div id="install">
+      <div class="grid-btn">
+        <a href="/dashboard?key=debug-key" class="btn btn-primary">
+          Open Dashboard
+          <svg class="icon">
+            <use href="/icons.svg#external"></use>
+          </svg>
+        </a>
+        <a href="/api/manifests" class="btn btn-secondary">
+          Inspect JSON Index
+          <svg class="icon">
+            <use href="/icons.svg#external"></use>
+          </svg>
+        </a>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <footer style="margin-top: 1.25rem;">
+      <div class="link-group">
+        <a href="/health">Health</a>
+        <a href="/api/sites">Sites</a>
+        <a href="/api/receipts">Receipts</a>
+        <a href="/api/drift">Drift</a>
+        <span><span class="online-dot"></span><span id="statusText">Checking SQLite...</span></span>
+      </div>
+      <p style="margin-top: 0.75rem; color: var(--secondary-foreground);">yaweb · OpenAgentWeb (SQLite WAL)</p>
+    </footer>
+
+    <!-- Changelog Modal -->
+    <div id="changelogModal" class="modal">
+      <div class="modal-content">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="width: 1.5rem;"></span>
+          <h2>Changelog</h2>
+          <span class="close-modal">&times;</span>
+        </div>
+        <div class="changelog">
+          {{CHANGELOG}}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/landing.js"></script>
+</body>
+
+</html>

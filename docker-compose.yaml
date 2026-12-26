@@ -1,0 +1,10 @@
+services:
+  yaweb:
+    build: .
+    container_name: yaweb
+    ports:
+      - 55914:55914
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
