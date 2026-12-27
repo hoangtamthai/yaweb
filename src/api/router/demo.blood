@@ -1,0 +1,62 @@
+namespace yaweb.api.router.demo
+
+pub fn handle_get_item(id: str) -> http.Response {
+    let item = std.json.object()
+    if id == "42" {
+        item.push("id", std.json.Value.Str { value: "42" })
+        item.push("name", std.json.Value.Str { value: "Mechanical Action Keyboard" })
+        item.push("priceCents", std.json.Value.from_i64(14900i64))
+        item.push("inStock", std.json.Value.Bool { value: true })
+    } else if id == "101" {
+        item.push("id", std.json.Value.Str { value: "101" })
+        item.push("name", std.json.Value.Str { value: "SQLite WAL Pocket Guide" })
+        item.push("priceCents", std.json.Value.from_i64(2900i64))
+        item.push("inStock", std.json.Value.Bool { value: true })
+    } else {
+        item.push("id", std.json.Value.Str { value: id.clone() })
+        item.push("name", std.json.Value.Str { value: "Demo Item #$id" })
+        item.push("priceCents", std.json.Value.from_i64(1999i64))
+        item.push("inStock", std.json.Value.Bool { value: true })
+    }
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: true })
+    root.push("item", item.finish())
+    http.Response.text(200u16, root.finish().encode()).with_content_type("application/json")
+}
+
+pub fn handle_create_booking(body_bytes: [u8]) -> http.Response needs { std.sys.Random, std.sys.Clock } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.object().finish() }
+    let guest = if body.get_view("guest_name") is .Some(v) { v.as_str() ?? "Guest" } else { "Guest" }
+    let today = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date)
+    let date = if body.get_view("date") is .Some(v) { v.as_str() ?? today } else { today }
+    let guests = if body.get_view("guests") is .Some(v) { v.as_i64() ?? 2i64 } else { 2i64 }
+    let rand_b = std.sys.Random.bytes(4u64) catch { _ => Vec.filled(4u64, 0xabu8) }
+    let hex_id = yaweb.utils.crypto.bytes_to_hex(rand_b.view_of())
+
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: true })
+    root.push("status", std.json.Value.Str { value: "confirmed" })
+    root.push("booking_id", std.json.Value.Str { value: "bk_$hex_id" })
+    root.push("guest_name", std.json.Value.Str { value: guest })
+    root.push("date", std.json.Value.Str { value: date })
+    root.push("guests", std.json.Value.from_i64(guests))
+    http.Response.text(201u16, root.finish().encode()).with_content_type("application/json")
+}
+
+pub fn handle_charge_payment(body_bytes: [u8]) -> http.Response needs { std.sys.Random } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.object().finish() }
+    let order_id = if body.get_view("order_id") is .Some(v) { v.as_str() ?? "unknown" } else { "unknown" }
+    let amount = if body.get_view("amount_cents") is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+    let currency = if body.get_view("currency") is .Some(v) { v.as_str() ?? "USD" } else { "USD" }
+    let rand_b = std.sys.Random.bytes(4u64) catch { _ => Vec.filled(4u64, 0xcdu8) }
+    let hex_id = yaweb.utils.crypto.bytes_to_hex(rand_b.view_of())
+
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: true })
+    root.push("charged", std.json.Value.Bool { value: true })
+    root.push("charge_id", std.json.Value.Str { value: "ch_$hex_id" })
+    root.push("order_id", std.json.Value.Str { value: order_id })
+    root.push("amount_cents", std.json.Value.from_i64(amount))
+    root.push("currency", std.json.Value.Str { value: currency })
+    http.Response.text(201u16, root.finish().encode()).with_content_type("application/json")
+}

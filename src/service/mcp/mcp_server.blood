@@ -1,0 +1,328 @@
+namespace yaweb.service.mcp.mcp_server
+
+pub struct McpServerContext {
+    pub runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    pub default_actor_id: str,
+    pub last_signature: str,
+}
+
+pub fn new_context(
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    default_actor_id: str = "mcp-agent",
+) -> McpServerContext {
+    McpServerContext {
+        runner_cfg: runner_cfg.clone(),
+        default_actor_id: default_actor_id.clone(),
+        last_signature: "",
+    }
+}
+
+priv fn build_tool_input_schema_json(m: yaweb.lib.manifest_schema.ActionManifest) -> str {
+    let base = std.json.Value.parse(m.input_schema_json) catch { _ => std.json.object().finish() }
+    let props = base.get("properties") catch { _ => std.json.object().finish() }
+
+    let out_props = std.json.object()
+    match props {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out_props.push(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+
+    if m.side_effect != .Read {
+        let idem = std.json.object()
+        idem.push("type", std.json.Value.Str { value: "string" })
+        idem.push("description", std.json.Value.Str { value: "Optional idempotency key to guarantee at-most-once write execution" })
+        out_props.push("_idempotency_key", idem.finish())
+    }
+    if m.side_effect == .WriteIrreversible {
+        let appr = std.json.object()
+        appr.push("type", std.json.Value.Str { value: "string" })
+        appr.push("description", std.json.Value.Str { value: "Required explicit approval token for write_irreversible actions" })
+        out_props.push("_approval_token", appr.finish())
+    }
+
+    let root = std.json.object()
+    root.push("type", std.json.Value.Str { value: "object" })
+    root.push("properties", out_props.finish())
+    if base.get_view("required") is .Some(_) {
+        let req = base.get("required") catch { _ => std.json.Value.Null }
+        if req.is_array() && req.len() > 0u64 {
+            root.push("required", req)
+        }
+    }
+    root.finish().encode()
+}
+
+pub fn build_catalog_and_signature(
+    mut handle: yaweb.db.client.DatabaseHandle,
+) -> (mcp.Catalog, str) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let published = yaweb.db.queries.list_published_manifests_with_site(mut handle)?
+    let tools: Vec<mcp.Tool> = Vec.with_capacity(published.len())
+    let sig_parts: Vec<str> = Vec.with_capacity(published.len())
+
+    for i in 0..published.len() {
+        let m = published[i].manifest
+        let s = published[i].site
+        let tool_name = "${s.domain}.${m.action_name}"
+        let se_str = yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect)
+        let desc_raw = yaweb.lib.manifest_schema.input_schema_description(m)
+        let base_desc = if desc_raw.is_empty() {
+            "Execute ${m.action_name} on ${s.display_name}"
+        } else {
+            desc_raw
+        }
+        let full_desc = "[$se_str] $base_desc (v${m.version}, drift: ${m.drift_score}%)"
+
+        let schema_raw = build_tool_input_schema_json(m)
+        let schema = mcp.Schema.parse(schema_raw) catch { _ => mcp.Schema.empty_object() }
+
+        let annotations = mcp.Tool.Annotations {
+            title: .Some("${s.display_name}: ${m.action_name}"),
+            read_only_hint: .Some(m.side_effect == .Read),
+            destructive_hint: .Some(m.side_effect == .WriteIrreversible),
+            idempotent_hint: .Some(m.side_effect == .Read),
+            open_world_hint: .Some(true),
+        }
+
+        let tool = mcp.Tool.new(move tool_name, move full_desc, move schema).with_annotations(move annotations)
+        tools.push(move tool)
+        sig_parts.push("${s.domain}.${m.action_name}@${m.id}:${m.version}:${m.drift_score}")
+    }
+
+    let resources: Vec<mcp.Resource> = [
+        mcp.Resource {
+            uri: "yaweb://sites",
+            name: "Indexed Sites",
+            description: .Some("All sites indexed in the SQLite action registry"),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "yaweb://receipts/recent",
+            name: "Recent Execution Receipts",
+            description: .Some("Most recent 20 signed execution and verification receipts"),
+            mime_type: .Some("application/json"),
+        },
+    ]
+
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Static { items: move resources },
+    }) catch {
+        e => fail yaweb.utils.error.internal_error("Failed to build MCP catalog: ${e.message}")
+    }
+
+    let sig = std.text.join(sig_parts, "|")
+    (move catalog, sig)
+}
+
+pub fn create_session(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    mut ctx: McpServerContext,
+) -> mcp.Session needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let (catalog, sig) = build_catalog_and_signature(mut handle)?
+    ctx.last_signature = sig
+    let cfg = mcp.Session.Config {
+        server: mcp.Implementation { name: "yaweb", version: yaweb.utils.constant.VERSION },
+        tool_changes: .Notify,
+    }
+    mcp.Session.new(move cfg, move catalog) catch {
+        e => fail yaweb.utils.error.internal_error("Failed to initialize MCP session: ${e.message}")
+    }
+}
+
+pub fn refresh_session_catalog(
+    mut session: mcp.Session,
+    mut handle: yaweb.db.client.DatabaseHandle,
+    mut ctx: McpServerContext,
+) -> bool needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let (catalog, sig) = build_catalog_and_signature(mut handle)?
+    if sig != ctx.last_signature {
+        ctx.last_signature = sig
+        session.set_catalog(move catalog)
+        let _ = session.notify_list_changed(.Tools)
+        return true
+    }
+    false
+}
+
+priv fn split_tool_name(tool_name: str) -> Option<(str, str)> {
+    // Format is <domain>.<action_name>; split at the LAST '.'
+    let n = tool_name.len()
+    let last_dot: u64 = n
+    for i in 0..n {
+        if tool_name.byte(i) == 46u8 {
+            last_dot = i
+        }
+    }
+    if last_dot == 0u64 || last_dot >= n - 1u64 {
+        return .None
+    }
+    let domain = tool_name[0u64..last_dot].clone()
+    let action = tool_name[(last_dot + 1u64)..n].clone()
+    .Some((domain, action))
+}
+
+pub fn handle_event(
+    mut session: mcp.Session,
+    mut handle: yaweb.db.client.DatabaseHandle,
+    mut ctx: McpServerContext,
+    ev: mcp.Event,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+    match ev {
+        .CallTool { call } => {
+            let _ = refresh_session_catalog(mut session, mut handle, mut ctx) catch { _ => false }
+            let .Some((domain, action_name)) = split_tool_name(call.name) else {
+                let err_obj = std.json.object()
+                err_obj.push("error", std.json.Value.Str { value: "TOOL_NOT_FOUND" })
+                err_obj.push("message", std.json.Value.Str { value: "Invalid tool name '${call.name}'" })
+                let _ = session.reply_tool(call.id, mcp.Tool.Result.error(err_obj.finish().encode()))
+                return
+            }
+
+            let raw_args = if call.arguments_raw.trim().is_empty() {
+                std.json.object().finish()
+            } else {
+                std.json.Value.parse(call.arguments_raw) catch { _ => std.json.object().finish() }
+            }
+
+            let idem_key = if raw_args.get_view("_idempotency_key") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let approval_tok = if raw_args.get_view("_approval_token") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let actor_id = if raw_args.get_view("_actor_id") is .Some(v) { v.as_str() ?? ctx.default_actor_id.clone() } else { ctx.default_actor_id.clone() }
+
+            // Strip _-prefixed control keys before passing to ActionRunner
+            let clean_obj = std.json.object()
+            match raw_args {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        if !keys[i].starts_with("_") {
+                            clean_obj.push(keys[i].clone(), values[i].clone())
+                        }
+                    }
+                },
+                _ => (),
+            }
+
+            let exec_req = yaweb.service.runner.action_runner.ExecuteActionRequest {
+                domain: domain,
+                action_name: action_name,
+                input: clean_obj.finish(),
+                actor_id: actor_id,
+                idempotency_key: idem_key,
+                approval_token: approval_tok,
+            }
+
+            let exec_res = try {
+                yaweb.service.runner.action_runner.execute_action(mut handle, ctx.runner_cfg, exec_req)?
+            }
+            match exec_res {
+                .Ok(res) => {
+                    let text = yaweb.service.runner.action_runner.execution_result_to_json(res).encode()
+                    let tool_res = if res.verified {
+                        mcp.Tool.Result.text(move text)
+                    } else {
+                        mcp.Tool.Result.error(move text)
+                    }
+                    let _ = session.reply_tool(call.id, move tool_res)
+                },
+                .Err(err) => {
+                    let err_obj = std.json.object()
+                    err_obj.push("error", std.json.Value.Str { value: yaweb.utils.error.error_name(err.kind) })
+                    err_obj.push("statusCode", std.json.Value.from_u64(err.status_code.to_u64()))
+                    err_obj.push("message", std.json.Value.Str { value: err.message })
+                    let _ = session.reply_tool(call.id, mcp.Tool.Result.error(err_obj.finish().encode()))
+                },
+            }
+        },
+
+        .ReadResource { request } => {
+            if request.uri == "yaweb://sites" {
+                let sites = yaweb.db.queries.list_sites(mut handle) catch { _ => Vec.new() }
+                let vals: Vec<std.json.Value> = Vec.with_capacity(sites.len())
+                for i in 0..sites.len() {
+                    vals.push(yaweb.db.schema.sites.site_to_json(sites[i]))
+                }
+                let text = (std.json.Value.List { items: vals.items }).encode()
+                let contents: Vec<mcp.Resource.Contents> = [
+                    mcp.Resource.Contents.Text {
+                        uri: request.uri.clone(),
+                        mime_type: .Some("application/json"),
+                        text: move text,
+                    },
+                ]
+                let _ = session.reply_resource_contents(request.id, move contents)
+            } else if request.uri == "yaweb://receipts/recent" {
+                let recs = yaweb.db.queries.list_receipts(mut handle, "", 20i64) catch { _ => Vec.new() }
+                let vals: Vec<std.json.Value> = Vec.with_capacity(recs.len())
+                for i in 0..recs.len() {
+                    vals.push(yaweb.db.schema.execution_receipts.receipt_to_json(recs[i]))
+                }
+                let text = (std.json.Value.List { items: vals.items }).encode()
+                let contents: Vec<mcp.Resource.Contents> = [
+                    mcp.Resource.Contents.Text {
+                        uri: request.uri.clone(),
+                        mime_type: .Some("application/json"),
+                        text: move text,
+                    },
+                ]
+                let _ = session.reply_resource_contents(request.id, move contents)
+            } else {
+                let _ = session.reply_error(request.id, jsonrpc.RpcError.invalid_params("Unknown resource URI: ${request.uri}"))
+            }
+        },
+
+        _ => (),
+    }
+}
+
+pub fn run_stdio_server(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+    let logger = yaweb.utils.logger.new("MCP", .Info, true)
+    let ctx = new_context(runner_cfg, "mcp-agent")
+    let session = create_session(mut handle, mut ctx)?
+    let runner = mcp.stdio.Runner.new()
+
+    yaweb.utils.logger.log(logger, "yaweb MCP stdio server ready")
+
+    while true {
+        let ev_opt = runner.next(mut session) catch {
+            e => {
+                yaweb.utils.logger.error(logger, "MCP stdio transport error: ${e.message}")
+                break
+            }
+        }
+        match ev_opt {
+            .Some(ev) => {
+                handle_event(mut session, mut handle, mut ctx, ev)
+                let _ = runner.flush(mut session) catch { _ => false }
+            },
+            .None => {
+                // EOF or broken pipe
+                break
+            },
+        }
+    }
+}
+
+pub fn handle_http_jsonrpc(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    body_bytes: [u8],
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+    let ctx = new_context(runner_cfg, "mcp-http-agent")
+    let session = create_session(mut handle, mut ctx)?
+
+    // Support both handshake-style direct tool calls and modern MCP frames over HTTP
+    if session.feed(body_bytes) is .Some(ev) {
+        handle_event(mut session, mut handle, mut ctx, ev)
+    }
+    let outbound = session.take_outbound()
+    if outbound.is_empty() {
+        return r#"{"jsonrpc":"2.0","result":{}}"#
+    }
+    outbound[0].bytes.to_str() catch { _ => r#"{"jsonrpc":"2.0","result":{}}"# }
+}

@@ -1,0 +1,359 @@
+namespace yaweb.service.runner.action_runner
+
+pub struct RunnerConfig {
+    pub approval_token: str,
+    pub signing_secret: str,
+    pub idempotency_ttl_seconds: i64 = 86400i64,
+    pub default_timeout_ms: u64 = 15000u64,
+    pub browser_bin: str = "",
+}
+
+pub fn config_from_env(env: yaweb.utils.env.EnvConfig) -> RunnerConfig {
+    RunnerConfig {
+        approval_token: env.mcp_auth_token.clone(),
+        signing_secret: env.vault_encryption_key.clone(),
+        idempotency_ttl_seconds: env.idempotency_ttl_seconds,
+        default_timeout_ms: env.execution_timeout_ms,
+        browser_bin: env.browser_bin.clone(),
+    }
+}
+
+pub fn empty_json_obj() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub struct ExecuteActionRequest {
+    pub manifest_id: str = "",
+    pub domain: str = "",
+    pub action_name: str = "",
+    pub input: std.json.Value = empty_json_obj(),
+    pub actor_id: str = "anonymous",
+    pub idempotency_key: str = "",
+    pub approval_token: str = "",
+    pub credentials: Option<yaweb.service.runner.http_executor.AuthCredentials> = .None,
+    pub allow_unpublished: bool = false,
+}
+
+pub struct ExecutionResult {
+    pub receipt_id: str,
+    pub manifest_id: str,
+    pub manifest_version: i64,
+    pub domain: str,
+    pub action_name: str,
+    pub execution_mode: str,
+    pub verified: bool,
+    pub replayed: bool,
+    pub duration_ms: i64,
+    pub data: std.json.Value,
+    pub verify_details: std.json.Value,
+    pub signature: str,
+    pub error_message: Option<str>,
+}
+
+pub fn execution_result_to_json(r: ExecutionResult) -> std.json.Value {
+    let o = std.json.object()
+    o.push("receiptId", std.json.Value.Str { value: r.receipt_id.clone() })
+    o.push("manifestId", std.json.Value.Str { value: r.manifest_id.clone() })
+    o.push("manifestVersion", std.json.Value.from_i64(r.manifest_version))
+    o.push("domain", std.json.Value.Str { value: r.domain.clone() })
+    o.push("actionName", std.json.Value.Str { value: r.action_name.clone() })
+    o.push("executionMode", std.json.Value.Str { value: r.execution_mode.clone() })
+    o.push("verified", std.json.Value.Bool { value: r.verified })
+    o.push("replayed", std.json.Value.Bool { value: r.replayed })
+    o.push("durationMs", std.json.Value.from_i64(r.duration_ms))
+    o.push("data", r.data.clone())
+    o.push("verifyDetails", r.verify_details.clone())
+    o.push("signature", std.json.Value.Str { value: r.signature.clone() })
+    match r.error_message {
+        .Some(e) => o.push("errorMessage", std.json.Value.Str { value: e.clone() }),
+        .None => o.push("errorMessage", std.json.Value.Null),
+    }
+    o.finish()
+}
+
+priv fn parse_cached_result(raw_json: str) -> ExecutionResult fails { yaweb.utils.error.YawebError } {
+    let v = std.json.Value.parse(raw_json) catch {
+        _ => fail yaweb.utils.error.internal_error("Corrupt cached idempotency response JSON")
+    }
+    let err_msg: Option<str> = if v.get_view("errorMessage") is .Some(em) { em.as_str() } else { .None }
+    ExecutionResult {
+        receipt_id: if v.get_view("receiptId") is .Some(x) { x.as_str() ?? "" } else { "" },
+        manifest_id: if v.get_view("manifestId") is .Some(x) { x.as_str() ?? "" } else { "" },
+        manifest_version: if v.get_view("manifestVersion") is .Some(x) { x.as_i64() ?? 1i64 } else { 1i64 },
+        domain: if v.get_view("domain") is .Some(x) { x.as_str() ?? "" } else { "" },
+        action_name: if v.get_view("actionName") is .Some(x) { x.as_str() ?? "" } else { "" },
+        execution_mode: if v.get_view("executionMode") is .Some(x) { x.as_str() ?? "api" } else { "api" },
+        verified: if v.get_view("verified") is .Some(x) { x.as_bool() ?? false } else { false },
+        replayed: true,
+        duration_ms: if v.get_view("durationMs") is .Some(x) { x.as_i64() ?? 0i64 } else { 0i64 },
+        data: v.get("data") catch { _ => std.json.Value.Null },
+        verify_details: v.get("verifyDetails") catch { _ => std.json.object().finish() },
+        signature: if v.get_view("signature") is .Some(x) { x.as_str() ?? "" } else { "" },
+        error_message: err_msg,
+    }
+}
+
+priv fn resolve_manifest(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    req: ExecuteActionRequest,
+) -> yaweb.db.queries.ManifestWithSite needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    if !req.manifest_id.is_empty() {
+        let .Some(found) = yaweb.db.queries.get_manifest_with_site_by_id(mut handle, req.manifest_id)? else {
+            fail yaweb.utils.error.manifest_not_found_error("Manifest '${req.manifest_id}' not found")
+        }
+        if !req.allow_unpublished && found.manifest.status != .Published {
+            let st = yaweb.lib.manifest_schema.manifest_status_to_str(found.manifest.status)
+            fail yaweb.utils.error.manifest_not_found_error("Manifest '${req.manifest_id}' is in status '$st' (not published)")
+        }
+        return found
+    }
+    if !req.domain.is_empty() && !req.action_name.is_empty() {
+        let .Some(found) = yaweb.db.queries.get_latest_published_manifest(mut handle, req.domain, req.action_name)? else {
+            fail yaweb.utils.error.manifest_not_found_error("No published manifest found for '${req.domain}.${req.action_name}'")
+        }
+        return found
+    }
+    fail yaweb.utils.error.manifest_not_found_error("Must specify either manifest_id or (domain + action_name)")
+}
+
+pub fn execute_action(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    cfg: RunnerConfig,
+    req: ExecuteActionRequest,
+) -> ExecutionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+    let logger = yaweb.utils.logger.new("RUNNER", .Info, true)
+    let mws = resolve_manifest(mut handle, req)?
+    let manifest = mws.manifest
+    let site = mws.site
+
+    // 1. Validate arguments against manifest input_schema
+    let validated_input = yaweb.lib.manifest_schema.validate_action_input(
+        manifest.input_schema_json,
+        req.input.clone(),
+    )?
+
+    // 2. Enforce approval gate on write_irreversible
+    if manifest.side_effect == .WriteIrreversible {
+        if req.approval_token.is_empty() || req.approval_token != cfg.approval_token {
+            fail yaweb.utils.error.approval_required_error("Action '${manifest.action_name}' has side_effect 'write_irreversible' and requires a valid approval token")
+        }
+    }
+
+    let actor_id = if req.actor_id.trim().is_empty() { "anonymous" } else { req.actor_id.clone() }
+    let input_hash = yaweb.utils.crypto.canonical_hash(validated_input.clone())
+    let req_hash_obj = std.json.object()
+    req_hash_obj.push("manifestId", std.json.Value.Str { value: manifest.id.clone() })
+    req_hash_obj.push("version", std.json.Value.from_i64(manifest.version))
+    req_hash_obj.push("input", validated_input.clone())
+    let request_hash = yaweb.utils.crypto.canonical_hash(req_hash_obj.finish())
+
+    // 3. Transactional idempotency check & lock acquisition
+    let idem_key = req.idempotency_key.trim()
+    let lock_acquired = false
+    if !idem_key.is_empty() {
+        let lock = yaweb.db.queries.acquire_idempotency_lock(
+            mut handle,
+            idem_key,
+            manifest.id,
+            request_hash,
+            cfg.idempotency_ttl_seconds,
+        )?
+        match lock {
+            .Completed { response_json } => {
+                return parse_cached_result(response_json)?
+            },
+            .Acquired => {
+                lock_acquired = true
+            },
+        }
+    }
+
+    let start_ns = std.sys.Clock.now()
+
+    let plan = std.json.Value.parse(manifest.execution_plan_json) catch {
+        _ => {
+            if lock_acquired {
+                let _ = yaweb.db.queries.fail_idempotency_key(mut handle, idem_key, r#"{"error":"corrupt execution_plan"}"#) catch { _ => () }
+            }
+            fail yaweb.utils.error.manifest_validation_error("Corrupt execution_plan JSON")
+        }
+    }
+    let plan_kind = if plan.get_view("kind") is .Some(k) { k.as_str() ?? "http" } else { "http" }
+
+    let execution_mode = "api"
+    let verified = false
+    let data = std.json.Value.Null
+    let error_message: Option<str> = .None
+    let rules_json = std.json.Value.parse("[]") catch { _ => std.json.Value.Null }
+    let fallback_used = false
+    let fallback_reason = ""
+    let http_status: Option<u64> = .None
+    let final_url = ""
+    let snapshot = std.json.Value.Null
+
+    if plan_kind == "http" {
+        let http_res = yaweb.service.runner.http_executor.execute_http_plan(
+            plan.clone(),
+            validated_input.clone(),
+            site.auth_type,
+            req.credentials,
+            cfg.signing_secret,
+            cfg.default_timeout_ms,
+        )
+        execution_mode = "api"
+        http_status = http_res.status
+        final_url = http_res.final_url.clone()
+        data = if http_res.has_json { http_res.json.clone() } else { std.json.Value.Str { value: http_res.text.clone() } }
+
+        let empty_dom: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
+        let ver = yaweb.service.runner.verifier.verify_rules(
+            manifest.verify_rules_json,
+            http_res.status,
+            http_res.json,
+            http_res.final_url,
+            empty_dom,
+            false,
+        )
+        rules_json = ver.rules_json
+        verified = http_res.error is .None && ver.verified
+        error_message = match http_res.error {
+            .Some(e) => .Some(e),
+            .None => ver.failure_summary,
+        }
+
+        // API-first fallback to blood-browser on drift or error
+        if !verified && plan.get_view("fallback") is .Some(_) {
+            fallback_used = true
+            fallback_reason = error_message ?? "Primary HTTP execution failed verification"
+            yaweb.utils.logger.warn(logger, "HTTP drift for ${site.domain}.${manifest.action_name} ($fallback_reason); falling back to blood-browser")
+
+            let fb_plan = plan.get("fallback") catch { _ => std.json.object().finish() }
+            let bw_res = yaweb.service.runner.browser_executor.execute_browser_plan(
+                fb_plan,
+                validated_input.clone(),
+                manifest.verify_rules_json,
+                cfg.default_timeout_ms,
+                cfg.browser_bin,
+            )
+            execution_mode = "browser"
+            http_status = bw_res.http_status
+            final_url = bw_res.final_url
+            data = bw_res.extracted
+            snapshot = bw_res.snapshot
+            rules_json = bw_res.verification.rules_json
+            verified = bw_res.ok
+            error_message = match bw_res.error {
+                .Some(e) => .Some(e),
+                .None => bw_res.verification.failure_summary,
+            }
+        }
+    } else {
+        let bw_res = yaweb.service.runner.browser_executor.execute_browser_plan(
+            plan,
+            validated_input.clone(),
+            manifest.verify_rules_json,
+            cfg.default_timeout_ms,
+            cfg.browser_bin,
+        )
+        execution_mode = "browser"
+        http_status = bw_res.http_status
+        final_url = bw_res.final_url
+        data = bw_res.extracted
+        snapshot = bw_res.snapshot
+        rules_json = bw_res.verification.rules_json
+        verified = bw_res.ok
+        error_message = match bw_res.error {
+            .Some(e) => .Some(e),
+            .None => bw_res.verification.failure_summary,
+        }
+    }
+
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    let duration_ms = (elapsed_ns / 1_000_000u64).to_i64()
+    let receipt_id = yaweb.utils.crypto.random_uuid()
+
+    // Sign receipt payload with HMAC-SHA256
+    let sig_rules: Vec<std.json.Value> = Vec.new()
+    if rules_json.is_array() {
+        for i in 0..rules_json.len() {
+            let item = rules_json.at(i) catch { _ => std.json.Value.Null }
+            let rk = if item.get_view("rule") is .Some(rv) {
+                if rv.get_view("kind") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+            } else { "" }
+            let passed = if item.get_view("passed") is .Some(pv) { pv.as_bool() ?? false } else { false }
+            let so = std.json.object()
+            so.push("kind", std.json.Value.Str { value: rk })
+            so.push("passed", std.json.Value.Bool { value: passed })
+            sig_rules.push(so.finish())
+        }
+    }
+
+    let sig_payload = std.json.object()
+    sig_payload.push("receiptId", std.json.Value.Str { value: receipt_id.clone() })
+    sig_payload.push("manifestId", std.json.Value.Str { value: manifest.id.clone() })
+    sig_payload.push("manifestVersion", std.json.Value.from_i64(manifest.version))
+    sig_payload.push("actorId", std.json.Value.Str { value: actor_id.clone() })
+    sig_payload.push("inputHash", std.json.Value.Str { value: input_hash.clone() })
+    sig_payload.push("executionMode", std.json.Value.Str { value: execution_mode.clone() })
+    sig_payload.push("verified", std.json.Value.Bool { value: verified })
+    sig_payload.push("rules", std.json.Value.List { items: sig_rules.items })
+    let signature = yaweb.utils.crypto.sign_receipt_payload(sig_payload.finish(), cfg.signing_secret)
+
+    let vd_obj = std.json.object()
+    vd_obj.push("rules", rules_json)
+    vd_obj.push("fallbackUsed", std.json.Value.Bool { value: fallback_used })
+    if !fallback_reason.is_empty() {
+        vd_obj.push("fallbackReason", std.json.Value.Str { value: fallback_reason })
+    }
+    if http_status is .Some(code) {
+        vd_obj.push("httpStatus", std.json.Value.from_u64(code))
+    }
+    if !final_url.is_empty() {
+        vd_obj.push("finalUrl", std.json.Value.Str { value: final_url })
+    }
+    if !snapshot.is_null() {
+        vd_obj.push("snapshot", snapshot)
+    }
+    vd_obj.push("signature", std.json.Value.Str { value: signature.clone() })
+    let verify_details = vd_obj.finish()
+
+    // 4. Write immutable execution receipt
+    let idem_opt: Option<str> = if idem_key.is_empty() { .None } else { .Some(idem_key.clone()) }
+    let _ = yaweb.db.queries.insert_execution_receipt(
+        mut handle,
+        receipt_id,
+        manifest.id,
+        manifest.version,
+        idem_opt,
+        actor_id,
+        input_hash,
+        execution_mode,
+        verified,
+        verify_details.encode(),
+        duration_ms,
+        error_message.clone(),
+    )?
+
+    let result = ExecutionResult {
+        receipt_id: receipt_id,
+        manifest_id: manifest.id,
+        manifest_version: manifest.version,
+        domain: site.domain,
+        action_name: manifest.action_name,
+        execution_mode: execution_mode,
+        verified: verified,
+        replayed: false,
+        duration_ms: duration_ms,
+        data: data,
+        verify_details: verify_details,
+        signature: signature,
+        error_message: error_message,
+    }
+
+    if lock_acquired {
+        let encoded = execution_result_to_json(result).encode()
+        yaweb.db.queries.complete_idempotency_key(mut handle, idem_key, encoded)?
+    }
+
+    result
+}

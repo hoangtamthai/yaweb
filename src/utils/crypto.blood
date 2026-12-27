@@ -1,0 +1,207 @@
+namespace yaweb.utils.crypto
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn hex_to_bytes(hex: str) -> Vec<u8> fails { yaweb.utils.error.YawebError } {
+    let n = hex.len()
+    if n % 2u64 != 0u64 {
+        fail yaweb.utils.error.vault_error("Hex string must have even length")
+    }
+    let out: Vec<u8> = Vec.with_capacity(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let hi = std.enc.hex_nibble(hex.byte(i))
+        let lo = std.enc.hex_nibble(hex.byte(i + 1u64))
+        let .Some(h) = hi else { fail yaweb.utils.error.vault_error("Invalid hex nibble") }
+        let .Some(l) = lo else { fail yaweb.utils.error.vault_error("Invalid hex nibble") }
+        out.push((h << 4u8) | l)
+        i += 2u64
+    }
+    out
+}
+
+pub fn hash_sha256(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = std.crypto.sha256(raw.view_of())
+    bytes_to_hex(digest)
+}
+
+priv fn push_canonical_json(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => {
+            if value { out.push_str("true") } else { out.push_str("false") }
+        },
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => {
+            let encoded = std.json.encode(value)
+            out.push_str(encoded)
+        },
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_canonical_json(mut out, items[i].clone())
+            }
+            out.push_byte(93u8)
+        },
+        .Object { keys, values } => {
+            let count = keys.len()
+            let indices: Vec<u64> = Vec.with_capacity(count)
+            for i in 0..count {
+                indices.push(i)
+            }
+            // Insertion sort indices by key name lexicographically
+            let i: u64 = 1u64
+            while i < indices.len() {
+                let cur = indices[i]
+                let j = i
+                while j > 0u64 && keys[indices[j - 1u64]] > keys[cur] {
+                    indices[j] = indices[j - 1u64]
+                    j -= 1u64
+                }
+                indices[j] = cur
+                i += 1u64
+            }
+            out.push_byte(123u8)
+            for k in 0..indices.len() {
+                if k > 0u64 { out.push_byte(44u8) }
+                let idx = indices[k]
+                out.push_str(std.json.encode(keys[idx]))
+                out.push_byte(58u8)
+                push_canonical_json(mut out, values[idx].clone())
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+pub fn canonical_json(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_canonical_json(mut out, v)
+    out.to_str() catch { _ => "{}" }
+}
+
+pub fn canonical_hash(v: std.json.Value) -> str {
+    hash_sha256(canonical_json(v))
+}
+
+pub fn sign_receipt_payload(payload: std.json.Value, secret: str) -> str {
+    let canon = canonical_json(payload)
+    let key_bytes = std.bytes.of_str(secret)
+    let data_bytes = std.bytes.of_str(canon)
+    let mac = std.crypto.HmacSha256.new(key_bytes.view_of())
+    mac.update(data_bytes.view_of())
+    let sig = mac.finish()
+    bytes_to_hex(sig)
+}
+
+pub fn verify_receipt_signature(payload: std.json.Value, signature: str, secret: str) -> bool {
+    let expected = sign_receipt_payload(payload, secret)
+    let a = std.bytes.of_str(expected)
+    let b = std.bytes.of_str(signature)
+    std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+priv fn derive_key32(raw_key: str) -> [u8; 32] {
+    if raw_key.len() == 64u64 {
+        let parsed = hex_to_bytes(raw_key) catch { _ => Vec.new() }
+        if parsed.len() == 32u64 {
+            let out: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 {
+                out[i] = parsed[i]
+            }
+            return out
+        }
+    }
+    let key_bytes = std.bytes.of_str(raw_key)
+    std.crypto.sha256(key_bytes.view_of())
+}
+
+pub fn encrypt_vault_secret(plaintext: str, key_input: str) -> str needs { std.sys.Random } fails { yaweb.utils.error.YawebError } {
+    let key = derive_key32(key_input)
+    let nonce_vec = std.sys.Random.bytes(12u64) catch { _ => fail yaweb.utils.error.vault_error("Failed to generate random nonce") }
+    let plain_bytes = std.bytes.of_str(plaintext)
+    let aad: [u8; 0] = []
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce_vec.view_of(), aad, plain_bytes.view_of(), mut sealed) catch {
+        _ => fail yaweb.utils.error.vault_error("AES-256-GCM encryption failed")
+    }
+    let sealed_slice = sealed.view_of()
+    if sealed_slice.len() < 16u64 {
+        fail yaweb.utils.error.vault_error("Unexpected sealed output length")
+    }
+    let ct_len = sealed_slice.len() - 16u64
+    let ct_hex = bytes_to_hex(sealed_slice[0u64..ct_len])
+    let tag_hex = bytes_to_hex(sealed_slice[ct_len..sealed_slice.len()])
+    let iv_hex = bytes_to_hex(nonce_vec.view_of())
+    "$iv_hex.$tag_hex.$ct_hex"
+}
+
+pub fn decrypt_vault_secret(encoded: str, key_input: str) -> str fails { yaweb.utils.error.YawebError } {
+    let parts = encoded.split(".")
+    if parts.len() != 3u64 {
+        fail yaweb.utils.error.vault_error("Malformed encrypted secret format")
+    }
+    let nonce = hex_to_bytes(parts[0])?
+    let tag = hex_to_bytes(parts[1])?
+    let ct = hex_to_bytes(parts[2])?
+    if nonce.len() != 12u64 || tag.len() != 16u64 {
+        fail yaweb.utils.error.vault_error("Invalid nonce or auth tag length")
+    }
+    let combined: Vec<u8> = Vec.with_capacity(ct.len() + tag.len())
+    for i in 0..ct.len() { combined.push(ct[i]) }
+    for i in 0..tag.len() { combined.push(tag[i]) }
+
+    let key = derive_key32(key_input)
+    let aad: [u8; 0] = []
+    let plain = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce.view_of(), aad, combined.view_of(), mut plain) catch {
+        _ => fail yaweb.utils.error.vault_error("AES-256-GCM decryption failed")
+    }
+    plain.to_str() catch { _ => fail yaweb.utils.error.vault_error("Decrypted secret is not valid UTF-8") }
+}
+
+pub fn random_uuid() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16u64) catch {
+        _ => Vec.filled(16u64, 0x42u8)
+    }
+    if bytes.len() == 16u64 {
+        bytes[6] = (bytes[6] & 0x0fu8) | 0x40u8
+        bytes[8] = (bytes[8] & 0x3fu8) | 0x80u8
+    }
+    let h = bytes_to_hex(bytes.view_of())
+    let p1 = h[0u64..8u64].clone()
+    let p2 = h[8u64..12u64].clone()
+    let p3 = h[12u64..16u64].clone()
+    let p4 = h[16u64..20u64].clone()
+    let p5 = h[20u64..32u64].clone()
+    "$p1-$p2-$p3-$p4-$p5"
+}
+
+test "crypto sha256, canonical hash, hmac and aes-gcm vault" {
+    provide { std.sys.Random.Live } {
+        let v1 = std.json.Value.parse("{\"b\":2,\"a\":1}")?
+        let v2 = std.json.Value.parse("{\"a\":1,\"b\":2}")?
+        assert canonical_hash(v1) == canonical_hash(v2)
+
+        let sig = sign_receipt_payload(v1, "secret-key")
+        assert verify_receipt_signature(v2, sig, "secret-key")
+        assert !verify_receipt_signature(v2, sig, "wrong-key")
+
+        let enc = encrypt_vault_secret("session=abc123", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+        let dec = decrypt_vault_secret(enc, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+        assert dec == "session=abc123"
+
+        let id = random_uuid()
+        assert id.len() == 36u64
+    }
+}

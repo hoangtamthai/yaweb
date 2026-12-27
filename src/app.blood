@@ -1,0 +1,187 @@
+namespace yaweb.app
+
+pub const ROUTE_HEALTH: u32 = 1u32
+pub const ROUTE_MCP: u32 = 2u32
+pub const ROUTE_DEMO_ITEM: u32 = 3u32
+pub const ROUTE_DEMO_BOOKINGS: u32 = 4u32
+pub const ROUTE_DEMO_CHARGE: u32 = 5u32
+pub const ROUTE_DASHBOARD: u32 = 6u32
+pub const ROUTE_LANDING: u32 = 7u32
+pub const ROUTE_CONFIGURE: u32 = 8u32
+pub const ROUTE_STATIC_CSS: u32 = 9u32
+pub const ROUTE_STATIC_JS: u32 = 10u32
+pub const ROUTE_STATIC_ICONS: u32 = 11u32
+
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", ROUTE_HEALTH)?
+    b.add_with_plan(.Post, "/mcp", ROUTE_MCP, http.BodyPlan.Worker {})?
+    b.add(.Get, "/demo/items/{id}", ROUTE_DEMO_ITEM)?
+    b.add(.Post, "/demo/bookings", ROUTE_DEMO_BOOKINGS)?
+    b.add(.Post, "/demo/payments/charge", ROUTE_DEMO_CHARGE)?
+    b.add(.Get, "/dashboard", ROUTE_DASHBOARD)?
+    b.add(.Get, "/", ROUTE_LANDING)?
+    b.add(.Get, "/configure", ROUTE_CONFIGURE)?
+    b.add(.Get, "/css/{file}", ROUTE_STATIC_CSS)?
+    b.add(.Get, "/js/{file}", ROUTE_STATIC_JS)?
+    b.add(.Get, "/icons.svg", ROUTE_STATIC_ICONS)?
+    yaweb.api.router.api.register_routes(mut b)?
+}
+
+priv fn health_response(mut handle: yaweb.db.client.DatabaseHandle) -> http.Response needs { std.sys.Fs } {
+    let stats = yaweb.db.queries.get_dashboard_stats(mut handle)
+    let mode = yaweb.db.client.journal_mode(mut handle)
+    let sq = std.json.object()
+    sq.push("mode", std.json.Value.Str { value: mode })
+    sq.push("publishedManifests", std.json.Value.from_i64(stats.published_manifests))
+    sq.push("sites", std.json.Value.from_i64(stats.total_sites))
+    let root = std.json.object()
+    root.push("status", std.json.Value.Str { value: "ok" })
+    root.push("service", std.json.Value.Str { value: "yaweb" })
+    root.push("runtime", std.json.Value.Str { value: "blood" })
+    root.push("sqlite", sq.finish())
+    yaweb.api.controller.actions_api.json_response(200u16, root.finish())
+}
+
+pub fn handle_request(
+    req: http.Request,
+    mut handle: yaweb.db.client.DatabaseHandle,
+    env: yaweb.utils.env.EnvConfig,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+    let cors_cfg = http.CorsConfig {
+        allow_origins: ["*"],
+        allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        allow_headers: "Content-Type, Authorization, Idempotency-Key, X-Approval-Token, X-Actor-Id",
+    }
+    if req.cors_preflight(cors_cfg) is .Some(pre) {
+        return pre
+    }
+
+    let rid = req.route_id()
+    let resp = match rid {
+        ROUTE_HEALTH => health_response(mut handle),
+        ROUTE_MCP => yaweb.api.router.mcp.handle_mcp_request(mut handle, runner_cfg, req.body_bytes()),
+        ROUTE_DEMO_ITEM => yaweb.api.router.demo.handle_get_item(req.param(0u64) ?? "42"),
+        ROUTE_DEMO_BOOKINGS => yaweb.api.router.demo.handle_create_booking(req.body_bytes()),
+        ROUTE_DEMO_CHARGE => yaweb.api.router.demo.handle_charge_payment(req.body_bytes()),
+        ROUTE_DASHBOARD => {
+            let query = yaweb.api.controller.actions_api.parse_query_map(req.query())
+            yaweb.api.router.dashboard.render_dashboard(mut handle, env, runner_cfg, query)
+        },
+        ROUTE_LANDING => yaweb.api.router.public.render_landing_page(env),
+        ROUTE_CONFIGURE => yaweb.api.router.public.render_landing_page(env),
+        ROUTE_STATIC_CSS => {
+            let f = req.param(0u64) ?? "style.css"
+            yaweb.api.router.public.serve_static_asset(req, "css/$f")
+        },
+        ROUTE_STATIC_JS => {
+            let f = req.param(0u64) ?? "landing.js"
+            yaweb.api.router.public.serve_static_asset(req, "js/$f")
+        },
+        ROUTE_STATIC_ICONS => yaweb.api.router.public.serve_static_asset(req, "icons.svg"),
+        _ => {
+            match yaweb.api.router.api.dispatch(req, mut handle, runner_cfg) {
+                .Some(r) => r,
+                .None => {
+                    let o = std.json.object()
+                    o.push("error", std.json.Value.Str { value: "Not Found" })
+                    yaweb.api.controller.actions_api.json_response(404u16, o.finish())
+                },
+            }
+        },
+    }
+
+    req.apply_cors(mut resp, cors_cfg)
+    resp
+}
+
+pub fn open_mutex_database(db_path: str) -> std.sync.Mutex<yaweb.db.client.DatabaseHandle> needs { std.sys.Fs, std.sys.Clock } fails { yaweb.utils.error.YawebError } {
+    let raw = yaweb.db.client.open_database(db_path)?
+    std.sync.Mutex.new(move raw)
+}
+
+pub fn close_mutex_database(move m: std.sync.Mutex<yaweb.db.client.DatabaseHandle>) needs { std.sys.Fs } {
+    let h = std.sync.Mutex.into_inner(move m)
+    yaweb.db.client.close_database(move h)
+}
+
+pub fn handle_request_with_mutex(
+    req: http.Request,
+    db_mutex: std.sync.Mutex<yaweb.db.client.DatabaseHandle>,
+    env: yaweb.utils.env.EnvConfig,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+    let cors_cfg = http.CorsConfig {
+        allow_origins: ["*"],
+        allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        allow_headers: "Content-Type, Authorization, Idempotency-Key, X-Approval-Token, X-Actor-Id",
+    }
+    if req.cors_preflight(cors_cfg) is .Some(pre) {
+        return pre
+    }
+
+    let rid = req.route_id()
+    // Stateless routes bypass the SQLite mutex completely for maximum concurrency
+    let resp = match rid {
+        ROUTE_DEMO_ITEM => yaweb.api.router.demo.handle_get_item(req.param(0u64) ?? "42"),
+        ROUTE_DEMO_BOOKINGS => yaweb.api.router.demo.handle_create_booking(req.body_bytes()),
+        ROUTE_DEMO_CHARGE => yaweb.api.router.demo.handle_charge_payment(req.body_bytes()),
+        ROUTE_LANDING => yaweb.api.router.public.render_landing_page(env),
+        ROUTE_CONFIGURE => yaweb.api.router.public.render_landing_page(env),
+        ROUTE_STATIC_CSS => {
+            let f = req.param(0u64) ?? "style.css"
+            yaweb.api.router.public.serve_static_asset(req, "css/$f")
+        },
+        ROUTE_STATIC_JS => {
+            let f = req.param(0u64) ?? "landing.js"
+            yaweb.api.router.public.serve_static_asset(req, "js/$f")
+        },
+        ROUTE_STATIC_ICONS => yaweb.api.router.public.serve_static_asset(req, "icons.svg"),
+        _ => {
+            db_mutex.with { mut db_handle =>
+                handle_request(req, mut db_handle, env, runner_cfg)
+            }
+        },
+    }
+
+    req.apply_cors(mut resp, cors_cfg)
+    resp
+}
+
+pub layer YawebApp(
+    db_mutex: std.sync.Mutex<yaweb.db.client.DatabaseHandle>,
+    env: yaweb.utils.env.EnvConfig,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+): http.App needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Stdio,
+    http.Client,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_request_with_mutex(req, db_mutex, env, runner_cfg)
+    }
+}
+
+pub layer YawebWorker(
+    db_mutex: std.sync.Mutex<yaweb.db.client.DatabaseHandle>,
+    env: yaweb.utils.env.EnvConfig,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+): http.WorkerHandler needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Stdio,
+    http.Client,
+} {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(handle_request_with_mutex(req, db_mutex, env, runner_cfg))
+    }
+}

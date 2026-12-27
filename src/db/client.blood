@@ -1,0 +1,104 @@
+namespace yaweb.db.client
+
+pub linear struct DatabaseHandle {
+    pub db: bsqlite.Database,
+    pub path: str,
+    pub is_memory: bool,
+}
+
+pub fn close_database(move handle: DatabaseHandle) needs { std.sys.Fs } {
+    let DatabaseHandle { db, path: _, is_memory: _ } = move handle
+    bsqlite.Database.close(move db)
+}
+
+pub fn sync_clock(mut handle: DatabaseHandle) needs { std.sys.Clock } {
+    handle.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+}
+
+pub fn journal_mode(mut handle: DatabaseHandle) -> str needs { std.sys.Fs } {
+    let rows = handle.db.query("PRAGMA journal_mode;") catch { _ => return "unknown" }
+    if rows.cell(0u64, 0u64) is .Some(v) {
+        return v.as_str() ?? "unknown"
+    }
+    "unknown"
+}
+
+pub fn foreign_keys_enabled(mut handle: DatabaseHandle) -> bool needs { std.sys.Fs } {
+    let rows = handle.db.query("PRAGMA foreign_keys;") catch { _ => return false }
+    if rows.cell(0u64, 0u64) is .Some(v) {
+        return (v.as_i64() ?? 0i64) == 1i64
+    }
+    false
+}
+
+priv fn load_schema_sql() -> str needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let candidates: Vec<str> = ["db/schema.sql", "./db/schema.sql"]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        let ok = std.sys.Fs.exists(p) catch { _ => false }
+        if ok {
+            return std.sys.Fs.read_text(p) catch {
+                _ => fail yaweb.utils.error.database_error("Failed to read $p")
+            }
+        }
+    }
+    fail yaweb.utils.error.database_error("Could not locate db/schema.sql")
+}
+
+pub fn open_database(db_path: str = "") -> DatabaseHandle needs { std.sys.Fs, std.sys.Clock } fails { yaweb.utils.error.YawebError } {
+    let target = if db_path.is_empty() { yaweb.utils.constant.DEFAULT_DATABASE_PATH } else { db_path.clone() }
+    let is_mem = target == ":memory:"
+
+    let db = if is_mem {
+        bsqlite.Database.open_memory_rw() catch {
+            _ => fail yaweb.utils.error.database_error("Failed to open in-memory bsqlite database")
+        }
+    } else {
+        let parent = std.path.parent(target) catch { _ => "" }
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                _ => fail yaweb.utils.error.database_error("Failed to create parent directory '$parent'")
+            }
+        }
+        bsqlite.Database.open_rw(target) catch {
+            _ => fail yaweb.utils.error.database_error("Failed to open bsqlite database at '$target'")
+        }
+    }
+
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.millis(yaweb.utils.constant.SQLITE_BUSY_TIMEOUT_MS))
+
+    if !is_mem {
+        let _ = db.exec("PRAGMA journal_mode = WAL;") catch {
+            _ => {
+                bsqlite.Database.close(move db)
+                fail yaweb.utils.error.database_error("Failed to enable WAL mode")
+            }
+        }
+    }
+    let _ = db.exec("PRAGMA foreign_keys = ON;") catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail yaweb.utils.error.database_error("Failed to enable foreign_keys")
+        }
+    }
+
+    let schema_sql = load_schema_sql() catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    let _ = db.exec(schema_sql) catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail yaweb.utils.error.database_error("Failed to execute db/schema.sql")
+        }
+    }
+
+    DatabaseHandle {
+        db: move db,
+        path: target,
+        is_memory: is_mem,
+    }
+}

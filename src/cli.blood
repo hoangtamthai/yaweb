@@ -1,0 +1,256 @@
+namespace yaweb.cli
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { _ => () }
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> (Vec<str>, Map<str, str>) {
+    let positionals: Vec<str> = Vec.new()
+    let flags: Map<str, str> = Map.new()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let body = a[2u64..a.len()].clone()
+            let eq = body.find("=") catch { _ => body.len() }
+            if eq < body.len() {
+                flags.insert(body[0u64..eq].clone(), body[(eq + 1u64)..body.len()].clone())
+            } else if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                flags.insert(body, args[i + 1u64].clone())
+                i += 1u64
+            } else {
+                flags.insert(body, "true")
+            }
+        } else {
+            positionals.push(a.clone())
+        }
+        i += 1u64
+    }
+    (move positionals, move flags)
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    write_line("yaweb (OpenAgentWeb — Blood Native) CLI")
+    write_line("")
+    write_line("Usage:")
+    write_line("  yaweb record <url> [--site <domain>] [--out <dir>]")
+    write_line("  yaweb compile <trace.zip|file.har> [--site <domain>] [--action <name>] [--all] [--db <path>]")
+    write_line("  yaweb list [--site <domain>] [--status <draft|verified|published|deprecated>] [--db <path>]")
+    write_line("  yaweb publish <manifest-id> [--db <path>]")
+    write_line("  yaweb seed [--db <path>] [--base-url <url>]")
+    write_line("  yaweb canary [--db <path>] [--include-drafts] [--no-temp-copy]")
+}
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
+        let env = yaweb.utils.env.load_env()
+        let runner_cfg = yaweb.service.runner.action_runner.config_from_env(env)
+        let args = std.os.args()
+        let (pos, flags) = parse_cli_args(args)
+
+        if pos.is_empty() || pos[0] == "help" || flags.contains("help") {
+            print_help()
+            return 0u8
+        }
+
+        let cmd = pos[0]
+        let db_path = flags.lookup("db") ?? env.database_path.clone()
+
+        match cmd {
+            "record" => {
+                if pos.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Error: record requires a <url> argument")
+                    return 1u8
+                }
+                let res = yaweb.service.indexer.recorder.record_session(
+                    pos[1],
+                    flags.lookup("site") ?? "",
+                    flags.lookup("out") ?? "./recordings",
+                    "",
+                    15000u64,
+                    env.browser_bin,
+                ) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                let o = std.json.object()
+                o.push("site", std.json.Value.Str { value: res.site })
+                o.push("url", std.json.Value.Str { value: res.url })
+                o.push("traceZipPath", std.json.Value.Str { value: res.trace_zip_path })
+                o.push("harPath", std.json.Value.Str { value: res.har_path })
+                o.push("accessibilityPath", std.json.Value.Str { value: res.accessibility_path })
+                o.push("formsCaptured", std.json.Value.from_u64(res.forms_captured))
+                write_line(o.finish().encode())
+                0u8
+            },
+
+            "compile" => {
+                if pos.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Error: compile requires a <trace.zip|file.har> argument")
+                    return 1u8
+                }
+                let handle = yaweb.db.client.open_database(db_path) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                defer yaweb.db.client.close_database(move handle)
+
+                let res = yaweb.service.indexer.compiler.compile_trace(
+                    mut handle,
+                    pos[1],
+                    flags.lookup("site") ?? "",
+                    flags.lookup("action") ?? "",
+                    flags.contains("all"),
+                ) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                let r_vals: Vec<std.json.Value> = Vec.with_capacity(res.route_templates.len())
+                for i in 0..res.route_templates.len() {
+                    r_vals.push(std.json.Value.Str { value: res.route_templates[i].pattern.clone() })
+                }
+                let m_vals: Vec<std.json.Value> = Vec.with_capacity(res.manifests.len())
+                for i in 0..res.manifests.len() {
+                    let m = res.manifests[i]
+                    let mo = std.json.object()
+                    mo.push("id", std.json.Value.Str { value: m.id.clone() })
+                    mo.push("action_name", std.json.Value.Str { value: m.action_name.clone() })
+                    mo.push("version", std.json.Value.from_i64(m.version))
+                    mo.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+                    mo.push("side_effect", std.json.Value.Str { value: yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect) })
+                    mo.push("kind", std.json.Value.Str { value: yaweb.lib.manifest_schema.execution_plan_kind(m) })
+                    m_vals.push(mo.finish())
+                }
+                let o = std.json.object()
+                o.push("site", std.json.Value.Str { value: res.site.domain })
+                o.push("routeTemplates", std.json.Value.List { items: r_vals.items })
+                o.push("manifests", std.json.Value.List { items: m_vals.items })
+                write_line(o.finish().encode())
+                0u8
+            },
+
+            "list" => {
+                let handle = yaweb.db.client.open_database(db_path) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                defer yaweb.db.client.close_database(move handle)
+
+                let rows = yaweb.db.queries.list_manifests(
+                    mut handle,
+                    flags.lookup("site") ?? "",
+                    flags.lookup("status") ?? "",
+                ) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+                for i in 0..rows.len() {
+                    let s = rows[i].site
+                    let m = rows[i].manifest
+                    let o = std.json.object()
+                    o.push("id", std.json.Value.Str { value: m.id.clone() })
+                    o.push("tool", std.json.Value.Str { value: "${s.domain}.${m.action_name}" })
+                    o.push("version", std.json.Value.from_i64(m.version))
+                    o.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+                    o.push("side_effect", std.json.Value.Str { value: yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect) })
+                    o.push("kind", std.json.Value.Str { value: yaweb.lib.manifest_schema.execution_plan_kind(m) })
+                    o.push("drift_score", std.json.Value.from_f64(m.drift_score))
+                    items.push(o.finish())
+                }
+                write_line((std.json.Value.List { items: items.items }).encode())
+                0u8
+            },
+
+            "publish" => {
+                if pos.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Error: publish requires a <manifest-id>")
+                    return 1u8
+                }
+                let handle = yaweb.db.client.open_database(db_path) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                defer yaweb.db.client.close_database(move handle)
+
+                let updated = yaweb.db.queries.update_manifest_status(mut handle, pos[1], .Published) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                write_line(yaweb.lib.manifest_schema.manifest_to_json(updated).encode())
+                0u8
+            },
+
+            "seed" => {
+                let handle = yaweb.db.client.open_database(db_path) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                defer yaweb.db.client.close_database(move handle)
+
+                let base_url = flags.lookup("base-url") ?? "http://${env.domain}:${env.port}"
+                let res = yaweb.db.seed.seed_database(mut handle, base_url) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                write_line("Seed complete | DB: ${res.database_path} | Site: ${res.domain} | Manifests: ${res.manifest_ids.len()}")
+                0u8
+            },
+
+            "canary" => {
+                let handle = yaweb.db.client.open_database(db_path) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                defer yaweb.db.client.close_database(move handle)
+
+                let summary = yaweb.service.canary.canary.run_canary_checks(
+                    mut handle,
+                    runner_cfg,
+                    flags.contains("include-drafts"),
+                    env.canary_window_size.to_i64(),
+                    env.drift_degraded_threshold,
+                    !flags.contains("no-temp-copy"),
+                ) catch {
+                    e => {
+                        std.sys.Stdio.eprintln(yaweb.utils.error.format_error(e))
+                        return 1u8
+                    }
+                }
+                write_line(yaweb.service.canary.canary.canary_summary_to_json(summary).encode())
+                if summary.failed > 0u64 { 1u8 } else { 0u8 }
+            },
+
+            _ => {
+                std.sys.Stdio.eprintln("Unknown command: $cmd")
+                print_help()
+                1u8
+            },
+        }
+    }
+}

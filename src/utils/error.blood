@@ -1,0 +1,99 @@
+namespace yaweb.utils.error
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    ManifestValidation,
+    InputValidation,
+    ManifestNotFound,
+    ApprovalRequired,
+    IdempotencyConflict,
+    IdempotencyInProgress,
+    Execution,
+    Verification,
+    Indexer,
+    Auth,
+    Vault,
+    Database,
+    Internal,
+}
+
+pub struct YawebError {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub status_code: u16,
+}
+
+pub fn error_name(kind: ErrorKind) -> str {
+    match kind {
+        .ManifestValidation => "[MANIFEST] Validation Error",
+        .InputValidation => "[INPUT] Validation Error",
+        .ManifestNotFound => "[MANIFEST] Not Found",
+        .ApprovalRequired => "[APPROVAL] Required",
+        .IdempotencyConflict => "[IDEMPOTENCY] Conflict",
+        .IdempotencyInProgress => "[IDEMPOTENCY] In Progress",
+        .Execution => "[RUNNER] Execution Error",
+        .Verification => "[VERIFY] Verification Error",
+        .Indexer => "[INDEXER] Error",
+        .Auth => "[AUTH] Error",
+        .Vault => "[VAULT] Error",
+        .Database => "[DB] Error",
+        .Internal => "Internal Error",
+    }
+}
+
+pub fn manifest_validation_error(msg: str) -> YawebError {
+    YawebError { kind: .ManifestValidation, message: msg.clone(), status_code: 400u16 }
+}
+
+pub fn input_validation_error(msg: str) -> YawebError {
+    YawebError { kind: .InputValidation, message: msg.clone(), status_code: 400u16 }
+}
+
+pub fn manifest_not_found_error(msg: str) -> YawebError {
+    YawebError { kind: .ManifestNotFound, message: msg.clone(), status_code: 404u16 }
+}
+
+pub fn approval_required_error(msg: str) -> YawebError {
+    YawebError { kind: .ApprovalRequired, message: msg.clone(), status_code: 403u16 }
+}
+
+pub fn idempotency_conflict_error(msg: str) -> YawebError {
+    YawebError { kind: .IdempotencyConflict, message: msg.clone(), status_code: 409u16 }
+}
+
+pub fn idempotency_in_progress_error(msg: str) -> YawebError {
+    YawebError { kind: .IdempotencyInProgress, message: msg.clone(), status_code: 409u16 }
+}
+
+pub fn execution_error(msg: str) -> YawebError {
+    YawebError { kind: .Execution, message: msg.clone(), status_code: 502u16 }
+}
+
+pub fn verification_error(msg: str) -> YawebError {
+    YawebError { kind: .Verification, message: msg.clone(), status_code: 422u16 }
+}
+
+pub fn indexer_error(msg: str) -> YawebError {
+    YawebError { kind: .Indexer, message: msg.clone(), status_code: 400u16 }
+}
+
+pub fn auth_error(msg: str) -> YawebError {
+    YawebError { kind: .Auth, message: msg.clone(), status_code: 401u16 }
+}
+
+pub fn vault_error(msg: str) -> YawebError {
+    YawebError { kind: .Vault, message: msg.clone(), status_code: 500u16 }
+}
+
+pub fn database_error(msg: str) -> YawebError {
+    YawebError { kind: .Database, message: msg.clone(), status_code: 500u16 }
+}
+
+pub fn internal_error(msg: str) -> YawebError {
+    YawebError { kind: .Internal, message: msg.clone(), status_code: 500u16 }
+}
+
+pub fn format_error(err: YawebError) -> str {
+    let tag = error_name(err.kind)
+    "$tag | ${err.message}"
+}

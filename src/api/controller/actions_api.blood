@@ -1,0 +1,364 @@
+namespace yaweb.api.controller.actions_api
+
+pub fn json_response(status: u16, val: std.json.Value) -> http.Response {
+    http.Response.text(status, val.encode()).with_content_type("application/json")
+}
+
+pub fn error_json_response(err: yaweb.utils.error.YawebError) -> http.Response {
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: yaweb.utils.error.error_name(err.kind) })
+    o.push("message", std.json.Value.Str { value: err.message.clone() })
+    json_response(err.status_code, o.finish())
+}
+
+pub fn parse_query_map(query_bytes: [u8]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let raw = std.text.from_utf8_slice(query_bytes) catch { _ => return m }
+    if raw.is_empty() { return m }
+    let pairs = raw.split("&")
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.is_empty() { continue }
+        let eq = p.find("=") catch { _ => p.len() }
+        let rk = p[0u64..eq].clone()
+        let rv = if eq + 1u64 <= p.len() { p[(eq + 1u64)..p.len()].clone() } else { "" }
+        let k = ""
+        let v = ""
+        std.enc.push_percent_decode_form_lossy(mut k, rk)
+        std.enc.push_percent_decode_form_lossy(mut v, rv)
+        m.insert(move k, move v)
+    }
+    m
+}
+
+pub fn list_sites_handler(mut handle: yaweb.db.client.DatabaseHandle) -> http.Response needs { std.sys.Fs } {
+    let sites = yaweb.db.queries.list_sites(mut handle) catch { e => return error_json_response(e) }
+    let items: Vec<std.json.Value> = Vec.with_capacity(sites.len())
+    for i in 0..sites.len() {
+        let s = sites[i]
+        let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str { value: s.id.clone() })
+        o.push("domain", std.json.Value.Str { value: s.domain.clone() })
+        o.push("displayName", std.json.Value.Str { value: s.display_name.clone() })
+        o.push("authType", std.json.Value.Str { value: s.auth_type.clone() })
+        o.push("status", std.json.Value.Str { value: s.status.clone() })
+        o.push("routeCount", std.json.Value.from_u64(routes.len()))
+        items.push(o.finish())
+    }
+    let root = std.json.object()
+    root.push("sites", std.json.Value.List { items: items.items })
+    json_response(200u16, root.finish())
+}
+
+pub fn upsert_site_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch {
+        _ => return error_json_response(yaweb.utils.error.input_validation_error("Invalid JSON body"))
+    }
+    let domain = if body.get_view("domain") is .Some(d) { (d.as_str() ?? "").trim() } else { "" }
+    if domain.is_empty() {
+        return error_json_response(yaweb.utils.error.input_validation_error("domain is required"))
+    }
+    let display_name = if body.get_view("displayName") is .Some(dn) {
+        let s = (dn.as_str() ?? "").trim()
+        if s.is_empty() { domain.clone() } else { s }
+    } else {
+        domain.clone()
+    }
+    let auth_type = if body.get_view("authType") is .Some(a) { a.as_str() ?? "none" } else { "none" }
+    let status = if body.get_view("status") is .Some(st) { st.as_str() ?? "active" } else { "active" }
+
+    let _ = yaweb.lib.manifest_schema.parse_auth_type(auth_type) catch { e => return error_json_response(e) }
+    let _ = yaweb.lib.manifest_schema.parse_site_status(status) catch { e => return error_json_response(e) }
+
+    let site = yaweb.db.queries.upsert_site(mut handle, domain, display_name, auth_type, status) catch {
+        e => return error_json_response(e)
+    }
+    let root = std.json.object()
+    root.push("site", yaweb.db.schema.sites.site_to_json(site))
+    json_response(201u16, root.finish())
+}
+
+pub fn list_manifests_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    query: Map<str, str>,
+) -> http.Response needs { std.sys.Fs } {
+    let domain = query.lookup("domain") ?? ""
+    let status = query.lookup("status") ?? ""
+    if !status.is_empty() {
+        let _ = yaweb.lib.manifest_schema.parse_manifest_status(status) catch {
+            e => return error_json_response(e)
+        }
+    }
+    let rows = yaweb.db.queries.list_manifests(mut handle, domain, status) catch {
+        e => return error_json_response(e)
+    }
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let s = rows[i].site
+        let m = rows[i].manifest
+        let o = std.json.object()
+        o.push("tool", std.json.Value.Str { value: "${s.domain}.${m.action_name}" })
+        o.push("domain", std.json.Value.Str { value: s.domain.clone() })
+        o.push("siteDisplayName", std.json.Value.Str { value: s.display_name.clone() })
+        o.push("manifest", yaweb.lib.manifest_schema.manifest_to_json(m))
+        items.push(o.finish())
+    }
+    let root = std.json.object()
+    root.push("manifests", std.json.Value.List { items: items.items })
+    json_response(200u16, root.finish())
+}
+
+pub fn get_manifest_handler(mut handle: yaweb.db.client.DatabaseHandle, id: str) -> http.Response needs { std.sys.Fs } {
+    let m_opt = yaweb.db.queries.get_manifest_by_id(mut handle, id) catch {
+        e => return error_json_response(e)
+    }
+    let .Some(m) = m_opt else {
+        return error_json_response(yaweb.utils.error.manifest_not_found_error("Manifest $id not found"))
+    }
+    let root = std.json.object()
+    root.push("manifest", yaweb.lib.manifest_schema.manifest_to_json(m))
+    json_response(200u16, root.finish())
+}
+
+pub fn create_manifest_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch {
+        _ => return error_json_response(yaweb.utils.error.input_validation_error("Invalid JSON body"))
+    }
+
+    let site_id = if body.get_view("site_id") is .Some(s) { s.as_str() ?? "" } else { "" }
+    if site_id.is_empty() {
+        let domain = if body.get_view("domain") is .Some(d) { (d.as_str() ?? "").trim() } else { "" }
+        if domain.is_empty() {
+            return error_json_response(yaweb.utils.error.input_validation_error("site_id or domain is required"))
+        }
+        let site = yaweb.db.queries.upsert_site(mut handle, domain, domain, "none", "active") catch {
+            e => return error_json_response(e)
+        }
+        site_id = site.id
+    }
+
+    let action_name = if body.get_view("action_name") is .Some(a) { a.as_str() ?? "" } else { "" }
+    let version = if body.get_view("version") is .Some(v) && v.as_i64() is .Some(ver) {
+        ver
+    } else {
+        yaweb.db.queries.get_next_manifest_version(mut handle, site_id, action_name) catch {
+            e => return error_json_response(e)
+        }
+    }
+
+    let se_str = if body.get_view("side_effect") is .Some(se) { se.as_str() ?? "read" } else { "read" }
+    let side_effect = yaweb.lib.manifest_schema.parse_side_effect(se_str) catch { e => return error_json_response(e) }
+
+    let st_str = if body.get_view("status") is .Some(st) { st.as_str() ?? "draft" } else { "draft" }
+    let status = yaweb.lib.manifest_schema.parse_manifest_status(st_str) catch { e => return error_json_response(e) }
+
+    let req_auth = if body.get_view("requires_auth") is .Some(ra) { ra.as_bool() ?? false } else { false }
+    let input_schema = body.get("input_schema") catch { _ => std.json.object().finish() }
+    let exec_plan = body.get("execution_plan") catch { _ => std.json.object().finish() }
+    let verify_rules = body.get("verify_rules") catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
+    let id = if body.get_view("id") is .Some(iv) { iv.as_str() ?? yaweb.utils.crypto.random_uuid() } else { yaweb.utils.crypto.random_uuid() }
+
+    let candidate = yaweb.lib.manifest_schema.ActionManifest {
+        id: id,
+        site_id: site_id,
+        action_name: action_name,
+        version: version,
+        side_effect: side_effect,
+        requires_auth: req_auth,
+        status: status,
+        input_schema_json: input_schema.encode(),
+        execution_plan_json: exec_plan.encode(),
+        verify_rules_json: verify_rules.encode(),
+        drift_score: 0.0,
+        created_at: "",
+    }
+    let created = yaweb.db.queries.insert_action_manifest(mut handle, candidate) catch {
+        e => return error_json_response(e)
+    }
+    let root = std.json.object()
+    root.push("manifest", yaweb.lib.manifest_schema.manifest_to_json(created))
+    json_response(201u16, root.finish())
+}
+
+pub fn publish_manifest_handler(mut handle: yaweb.db.client.DatabaseHandle, id: str) -> http.Response needs { std.sys.Fs } {
+    let updated = yaweb.db.queries.update_manifest_status(mut handle, id, .Published) catch {
+        e => return error_json_response(e)
+    }
+    let root = std.json.object()
+    root.push("manifest", yaweb.lib.manifest_schema.manifest_to_json(updated))
+    json_response(200u16, root.finish())
+}
+
+pub fn update_manifest_status_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    id: str,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch {
+        _ => return error_json_response(yaweb.utils.error.input_validation_error("Invalid JSON body"))
+    }
+    let st_raw = if body.get_view("status") is .Some(s) { s.as_str() ?? "" } else { "" }
+    let status = yaweb.lib.manifest_schema.parse_manifest_status(st_raw) catch {
+        e => return error_json_response(e)
+    }
+    let updated = yaweb.db.queries.update_manifest_status(mut handle, id, status) catch {
+        e => return error_json_response(e)
+    }
+    let root = std.json.object()
+    root.push("manifest", yaweb.lib.manifest_schema.manifest_to_json(updated))
+    json_response(200u16, root.finish())
+}
+
+pub fn execute_action_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    domain: str,
+    action_name: str,
+    body_bytes: [u8],
+    idem_header: Option<str>,
+    approval_header: Option<str>,
+    actor_header: Option<str>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+    let body = if body_bytes.len() == 0u64 {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.object().finish() }
+    }
+
+    let input = if body.get_view("input") is .Some(iv) && iv.is_object() {
+        body.get("input") catch { _ => body.clone() }
+    } else {
+        body.clone()
+    }
+
+    let idem_key = match idem_header {
+        .Some(k) => k.clone(),
+        .None => if body.get_view("idempotencyKey") is .Some(k) { k.as_str() ?? "" } else { "" },
+    }
+    let approval_tok = match approval_header {
+        .Some(t) => t.clone(),
+        .None => if body.get_view("approvalToken") is .Some(t) { t.as_str() ?? "" } else { "" },
+    }
+    let actor_id = match actor_header {
+        .Some(a) => a.clone(),
+        .None => if body.get_view("actorId") is .Some(a) { a.as_str() ?? "rest-client" } else { "rest-client" },
+    }
+
+    let req = yaweb.service.runner.action_runner.ExecuteActionRequest {
+        domain: domain.clone(),
+        action_name: action_name.clone(),
+        input: input,
+        actor_id: actor_id,
+        idempotency_key: idem_key,
+        approval_token: approval_tok,
+    }
+
+    let res = yaweb.service.runner.action_runner.execute_action(mut handle, runner_cfg, req) catch {
+        e => return error_json_response(e)
+    }
+    let code: u16 = if res.verified { 200u16 } else { 422u16 }
+    json_response(code, yaweb.service.runner.action_runner.execution_result_to_json(res))
+}
+
+pub fn list_receipts_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    query: Map<str, str>,
+) -> http.Response needs { std.sys.Fs } {
+    let manifest_id = query.lookup("manifestId") ?? ""
+    let limit = if query.lookup("limit") is .Some(ls) {
+        let n = std.num.parse_i64(ls) catch { _ => 50i64 }
+        if n < 1i64 { 1i64 } else if n > 200i64 { 200i64 } else { n }
+    } else {
+        50i64
+    }
+    let rows = yaweb.db.queries.list_receipts(mut handle, manifest_id, limit) catch {
+        e => return error_json_response(e)
+    }
+    let vals: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        vals.push(yaweb.db.schema.execution_receipts.receipt_to_json(rows[i]))
+    }
+    let root = std.json.object()
+    root.push("receipts", std.json.Value.List { items: vals.items })
+    json_response(200u16, root.finish())
+}
+
+pub fn get_receipt_handler(mut handle: yaweb.db.client.DatabaseHandle, id: str) -> http.Response needs { std.sys.Fs } {
+    let row_opt = yaweb.db.queries.get_receipt_by_id(mut handle, id) catch {
+        e => return error_json_response(e)
+    }
+    let .Some(row) = row_opt else {
+        return error_json_response(yaweb.utils.error.manifest_not_found_error("Receipt $id not found"))
+    }
+    let root = std.json.object()
+    root.push("receipt", yaweb.db.schema.execution_receipts.receipt_to_json(row))
+    json_response(200u16, root.finish())
+}
+
+pub fn list_drift_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    query: Map<str, str>,
+) -> http.Response needs { std.sys.Fs } {
+    let manifest_id = query.lookup("manifestId") ?? ""
+    let checks = yaweb.db.queries.list_recent_drift_checks(mut handle, manifest_id, 50i64) catch {
+        e => return error_json_response(e)
+    }
+    let manifests = yaweb.db.queries.list_manifests(mut handle) catch {
+        e => return error_json_response(e)
+    }
+
+    let check_vals: Vec<std.json.Value> = Vec.with_capacity(checks.len())
+    for i in 0..checks.len() {
+        check_vals.push(yaweb.db.schema.drift_checks.drift_check_to_json(checks[i]))
+    }
+    let m_vals: Vec<std.json.Value> = Vec.with_capacity(manifests.len())
+    for i in 0..manifests.len() {
+        let s = manifests[i].site
+        let m = manifests[i].manifest
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str { value: m.id.clone() })
+        o.push("tool", std.json.Value.Str { value: "${s.domain}.${m.action_name}" })
+        o.push("version", std.json.Value.from_i64(m.version))
+        o.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+        o.push("sideEffect", std.json.Value.Str { value: yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect) })
+        o.push("driftScore", std.json.Value.from_f64(m.drift_score))
+        m_vals.push(o.finish())
+    }
+
+    let root = std.json.object()
+    root.push("manifests", std.json.Value.List { items: m_vals.items })
+    root.push("checks", std.json.Value.List { items: check_vals.items })
+    json_response(200u16, root.finish())
+}
+
+pub fn run_canary_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+    let body = if body_bytes.len() == 0u64 {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.object().finish() }
+    }
+    let include_drafts = if body.get_view("includeDrafts") is .Some(b) { b.as_bool() ?? false } else { false }
+    let use_temp = if body.get_view("useTempCopy") is .Some(b) { b.as_bool() ?? true } else { true }
+
+    let summary = yaweb.service.canary.canary.run_canary_checks(
+        mut handle,
+        runner_cfg,
+        include_drafts,
+        10i64,
+        50.0,
+        use_temp,
+    ) catch { e => return error_json_response(e) }
+
+    json_response(200u16, yaweb.service.canary.canary.canary_summary_to_json(summary))
+}

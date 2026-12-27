@@ -1,0 +1,236 @@
+namespace yaweb.service.runner.browser_executor
+
+pub struct BrowserExecutionResult {
+    pub ok: bool,
+    pub http_status: Option<u64>,
+    pub final_url: str,
+    pub extracted: std.json.Value,
+    pub snapshot: std.json.Value,
+    pub verification: yaweb.service.runner.verifier.VerificationSummary,
+    pub error: Option<str>,
+}
+
+priv fn build_execution_js(
+    steps: std.json.Value,
+    input: std.json.Value,
+    verify_rules_json: str,
+) -> str fails { yaweb.utils.error.YawebError } {
+    // Interpolate step values before embedding into blood-browser eval script
+    let rendered_steps: Vec<std.json.Value> = Vec.new()
+    if steps.is_array() {
+        for i in 0..steps.len() {
+            let st = steps.at(i) catch { _ => std.json.Value.Null }
+            let rendered = yaweb.service.runner.template.interpolate_json_value(st, input)?
+            rendered_steps.push(rendered)
+        }
+    }
+    let steps_json = (std.json.Value.List { items: rendered_steps.items }).encode()
+
+    // Collect dom_selector_visible selectors from verify_rules
+    let dom_selectors: Vec<std.json.Value> = Vec.new()
+    let rules = std.json.Value.parse(verify_rules_json) catch { _ => std.json.Value.Null }
+    if rules.is_array() {
+        for i in 0..rules.len() {
+            let r = rules.at(i) catch { _ => std.json.Value.Null }
+            let kind = if r.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+            if kind == "dom_selector_visible" {
+                if r.get_view("selector") is .Some(s) && s.as_str() is .Some(sel) {
+                    dom_selectors.push(std.json.Value.Str { value: sel })
+                }
+            }
+        }
+    }
+    let selectors_json = (std.json.Value.List { items: dom_selectors.items }).encode()
+
+    let js = r#"(() => {
+  const steps = "#
+    js.push(steps_json)
+    js.push(r#";
+  const domSelectors = "#)
+    js.push(selectors_json)
+    js.push(r#";
+  function findLocator(loc) {
+    if (!loc) return null;
+    if (loc.strategy === 'css') return document.querySelector(loc.selector);
+    if (loc.strategy === 'testid') return document.querySelector('[data-testid="' + loc.testId + '"]');
+    if (loc.strategy === 'placeholder') return document.querySelector('[placeholder="' + loc.text + '"]');
+    if (loc.strategy === 'label') {
+      const labels = Array.from(document.querySelectorAll('label'));
+      for (const lbl of labels) {
+        if ((lbl.textContent || '').trim().includes(loc.text)) {
+          const f = lbl.getAttribute('for');
+          if (f) return document.getElementById(f);
+          const inner = lbl.querySelector('input, select, textarea');
+          if (inner) return inner;
+        }
+      }
+      return document.querySelector('[aria-label="' + loc.text + '"]');
+    }
+    if (loc.strategy === 'role') {
+      const tag = loc.role === 'button' ? 'button, input[type="submit"], [role="button"]' : '[role="' + loc.role + '"]';
+      const nodes = Array.from(document.querySelectorAll(tag));
+      if (!loc.name) return nodes[0] || null;
+      return nodes.find((n) => (n.textContent || n.getAttribute('aria-label') || n.value || '').trim().includes(loc.name)) || null;
+    }
+    if (loc.strategy === 'text') {
+      const all = Array.from(document.querySelectorAll('*'));
+      return all.find((n) => n.children.length === 0 && (n.textContent || '').trim().includes(loc.text)) || null;
+    }
+    return null;
+  }
+  const extracted = {};
+  let stepError = null;
+  try {
+    for (const step of steps) {
+      if (step.action === 'extract_text') {
+        const el = findLocator(step.locator);
+        if (!el) throw new Error('Element not found for extract_text: ' + JSON.stringify(step.locator));
+        extracted[step.as] = (el.textContent || '').trim();
+      } else if (step.action === 'extract_attribute') {
+        const el = findLocator(step.locator);
+        if (!el) throw new Error('Element not found for extract_attribute');
+        extracted[step.as] = el.getAttribute(step.attribute);
+      } else if (step.action === 'fill') {
+        const el = findLocator(step.locator);
+        if (!el) throw new Error('Element not found for fill');
+        el.value = String(step.value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (step.action === 'select') {
+        const el = findLocator(step.locator);
+        if (!el) throw new Error('Element not found for select');
+        el.value = String(step.value);
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (step.action === 'click') {
+        const el = findLocator(step.locator);
+        if (!el) throw new Error('Element not found for click');
+        el.click();
+      } else if (step.action === 'wait_for') {
+        const el = step.locator ? findLocator(step.locator) : (step.selector ? document.querySelector(step.selector) : document.body);
+        if (!el) throw new Error('wait_for target not found');
+      }
+    }
+  } catch (e) {
+    stepError = String(e && e.message ? e.message : e);
+  }
+  const domChecks = {};
+  for (const sel of domSelectors) {
+    const el = document.querySelector(sel);
+    if (!el) {
+      domChecks[sel] = { visible: false, textContent: '', error: 'Selector not found: ' + sel };
+    } else {
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      const hidden = el.hidden || (style && (style.display === 'none' || style.visibility === 'hidden'));
+      domChecks[sel] = { visible: !hidden, textContent: (el.textContent || '').trim(), error: '' };
+    }
+  }
+  const headings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 10).map((h) => (h.textContent || '').trim()).filter(Boolean);
+  return {
+    extracted,
+    stepError,
+    domChecks,
+    snapshot: { title: document.title || '', url: window.location.href, headings }
+  };
+})()"#)
+    js
+}
+
+pub fn execute_browser_plan(
+    plan: std.json.Value,
+    input: std.json.Value,
+    verify_rules_json: str,
+    default_timeout_ms: u64 = 15000u64,
+    browser_override: str = "",
+) -> BrowserExecutionResult needs { std.sys.Fs, std.sys.Process } {
+    let raw_url = if plan.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+    let target_url = yaweb.service.runner.template.interpolate_url(raw_url, input) catch {
+        e => {
+            let empty_map: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
+            let ver = yaweb.service.runner.verifier.verify_rules(verify_rules_json, .None, std.json.Value.Null, raw_url, empty_map, true)
+            return BrowserExecutionResult {
+                ok: false, http_status: .None, final_url: raw_url,
+                extracted: std.json.object().finish(), snapshot: std.json.object().finish(),
+                verification: ver, error: .Some(e.message),
+            }
+        }
+    }
+
+    let steps = plan.get("steps") catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
+    let timeout_ms = if plan.get_view("timeoutMs") is .Some(t) { t.as_u64() ?? default_timeout_ms } else { default_timeout_ms }
+
+    let js = build_execution_js(steps, input, verify_rules_json) catch {
+        e => {
+            let empty_map: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
+            let ver = yaweb.service.runner.verifier.verify_rules(verify_rules_json, .None, std.json.Value.Null, target_url, empty_map, true)
+            return BrowserExecutionResult {
+                ok: false, http_status: .None, final_url: target_url,
+                extracted: std.json.object().finish(), snapshot: std.json.object().finish(),
+                verification: ver, error: .Some(e.message),
+            }
+        }
+    }
+
+    let eval_res = yaweb.utils.browser.eval_page(target_url, js, "", timeout_ms, browser_override) catch {
+        e => {
+            let empty_map: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
+            let ver = yaweb.service.runner.verifier.verify_rules(verify_rules_json, .None, std.json.Value.Null, target_url, empty_map, true)
+            return BrowserExecutionResult {
+                ok: false, http_status: .None, final_url: target_url,
+                extracted: std.json.object().finish(), snapshot: std.json.object().finish(),
+                verification: ver, error: .Some(e.message),
+            }
+        }
+    }
+
+    let extracted = eval_res.data.get("extracted") catch { _ => std.json.object().finish() }
+    let snapshot = eval_res.data.get("snapshot") catch { _ => std.json.object().finish() }
+    let step_err: Option<str> = if eval_res.data.get_view("stepError") is .Some(se) {
+        se.as_str()
+    } else {
+        .None
+    }
+
+    let dom_map: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
+    if eval_res.data.get_view("domChecks") is .Some(_) {
+        let checks = eval_res.data.get("domChecks") catch { _ => std.json.Value.Null }
+        match checks {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let sel = keys[i].clone()
+                    let v = values[i].clone()
+                    let vis = if v.get_view("visible") is .Some(b) { b.as_bool() ?? false } else { false }
+                    let txt = if v.get_view("textContent") is .Some(t) { t.as_str() ?? "" } else { "" }
+                    let err_s = if v.get_view("error") is .Some(er) { er.as_str() ?? "" } else { "" }
+                    dom_map.insert(sel.clone(), yaweb.service.runner.verifier.DomCheckOutcome {
+                        selector: sel,
+                        visible: vis,
+                        text_content: txt,
+                        error: err_s,
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let status_opt: Option<u64> = if eval_res.status > 0u64 { Option.Some(eval_res.status) } else { Option.Some(200u64) }
+    let verification = yaweb.service.runner.verifier.verify_rules(
+        verify_rules_json,
+        status_opt,
+        extracted.clone(),
+        eval_res.url,
+        dom_map,
+        true,
+    )
+
+    let ok = verification.verified && step_err is .None
+    BrowserExecutionResult {
+        ok: ok,
+        http_status: status_opt,
+        final_url: eval_res.url,
+        extracted: extracted,
+        snapshot: snapshot,
+        verification: verification,
+        error: step_err,
+    }
+}

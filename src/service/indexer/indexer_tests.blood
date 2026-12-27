@@ -1,0 +1,61 @@
+namespace yaweb.service.indexer.indexer_tests
+
+test "parameterizes numeric IDs, UUIDs, and clusters URLs into route templates" {
+    let p1 = yaweb.service.indexer.route_clusterer.parameterize_path("/items/12345/checkout")
+    assert p1.pattern == "/items/{id}/checkout"
+
+    let p2 = yaweb.service.indexer.route_clusterer.parameterize_path("/users/550e8400-e29b-41d4-a716-446655440000/orders/987")
+    assert p2.pattern == "/users/{user_id}/orders/{order_id}"
+
+    let urls: Vec<str> = [
+        "https://shop.test/items/10/checkout",
+        "https://shop.test/items/20/checkout",
+        "https://shop.test/static/app.js",
+        "https://other.test/ignored/1",
+    ]
+    let clusters = yaweb.service.indexer.route_clusterer.cluster_urls_to_route_templates(urls, "shop.test")
+    assert clusters.len() == 1u64
+    assert clusters[0].pattern == "/items/{id}/checkout"
+    assert clusters[0].hit_count == 2u64
+}
+
+test "compiles a trace.zip archive containing HAR + accessibility snapshot into SQLite draft manifest and route templates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yaweb-idx-")?
+        defer { let _ = tmp.close() catch { _ => () } }
+
+        let har_json = r#"{"log":{"entries":[
+            {"request":{"method":"GET","url":"http://shop.local/items/42/checkout"},"response":{"status":200,"content":{"mimeType":"text/html"}}},
+            {"request":{"method":"POST","url":"http://shop.local/api/bookings","postData":{"mimeType":"application/json","text":"{\"guest_name\":\"Grace Hopper\",\"guests\":3}"}},"response":{"status":201,"content":{"mimeType":"application/json","text":"{\"ok\":true,\"status\":\"confirmed\",\"booking_id\":\"bk-999\"}"}}}
+        ]}}"#
+        let acc_json = r##"{"url":"http://shop.local/items/42/checkout","title":"Checkout","forms":[{"id":"booking-form","action":"/api/bookings","method":"POST","submitText":"Reserve","submitSelector":"[data-testid=\"submit\"]","fields":[{"name":"guest_name","type":"text","label":"Guest Name","required":true,"selector":"#guest_name"},{"name":"guests","type":"number","label":"Guests","required":true,"selector":"#guests"}]}]}"##
+        let meta_json = r#"{"site":"shop.local","startUrl":"http://shop.local/items/42/checkout"}"#
+
+        let archive = zip.Archive.new()
+        archive.put("recording.har", std.bytes.of_str(har_json).view_of(), .Deflated)?
+        archive.put("accessibility.json", std.bytes.of_str(acc_json).view_of(), .Deflated)?
+        archive.put("metadata.json", std.bytes.of_str(meta_json).view_of(), .Deflated)?
+        let zip_path = std.path.join(tmp.path(), "session.trace.zip")
+        std.sys.Fs.write(zip_path, archive.to_bytes())?
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let compiled = yaweb.service.indexer.compiler.compile_trace(mut handle, zip_path, "shop.local")?
+        assert compiled.site.domain == "shop.local"
+        assert compiled.route_templates.len() == 2u64
+        assert compiled.manifests.len() == 1u64
+
+        let draft = compiled.manifests[0]
+        assert draft.status == .Draft
+        assert draft.action_name == "create_bookings"
+        assert draft.side_effect == .WriteReversible
+
+        let plan = std.json.Value.parse(draft.execution_plan_json)?
+        assert plan.get("kind")?.as_str() == .Some("http")
+        assert plan.get("fallback")?.get("kind")?.as_str() == .Some("playwright")
+
+        let persisted = yaweb.db.queries.list_manifests(mut handle, "", "draft")?
+        assert persisted.len() == 1u64
+    }
+}

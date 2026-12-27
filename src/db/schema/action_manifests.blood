@@ -1,0 +1,35 @@
+namespace yaweb.db.schema.action_manifests
+
+pub struct ActionManifestRow {
+    pub id: str,
+    pub site_id: str,
+    pub action_name: str,
+    pub version: i64,
+    pub side_effect: str,
+    pub requires_auth: i64,
+    pub status: str,
+    pub input_schema: str,
+    pub execution_plan: str,
+    pub verify_rules: str,
+    pub drift_score: f64,
+    pub created_at: str,
+}
+
+pub fn to_manifest(row: ActionManifestRow) -> yaweb.lib.manifest_schema.ActionManifest fails { yaweb.utils.error.YawebError } {
+    let m = yaweb.lib.manifest_schema.ActionManifest {
+        id: row.id.clone(),
+        site_id: row.site_id.clone(),
+        action_name: row.action_name.clone(),
+        version: row.version,
+        side_effect: yaweb.lib.manifest_schema.parse_side_effect(row.side_effect)?,
+        requires_auth: row.requires_auth != 0i64,
+        status: yaweb.lib.manifest_schema.parse_manifest_status(row.status)?,
+        input_schema_json: row.input_schema.clone(),
+        execution_plan_json: row.execution_plan.clone(),
+        verify_rules_json: row.verify_rules.clone(),
+        drift_score: row.drift_score,
+        created_at: row.created_at.clone(),
+    }
+    yaweb.lib.manifest_schema.validate_manifest(m)?
+    m
+}

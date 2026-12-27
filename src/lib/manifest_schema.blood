@@ -1,0 +1,656 @@
+namespace yaweb.lib.manifest_schema
+
+@derive(Copy, Eq)
+pub enum SideEffect {
+    Read,
+    WriteReversible,
+    WriteIrreversible,
+}
+
+pub fn side_effect_to_str(se: SideEffect) -> str {
+    match se {
+        .Read => "read",
+        .WriteReversible => "write_reversible",
+        .WriteIrreversible => "write_irreversible",
+    }
+}
+
+pub fn parse_side_effect(raw: str) -> SideEffect fails { yaweb.utils.error.YawebError } {
+    match raw {
+        "read" => .Read,
+        "write_reversible" => .WriteReversible,
+        "write_irreversible" => .WriteIrreversible,
+        _ => fail yaweb.utils.error.manifest_validation_error("Invalid side_effect: $raw"),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ManifestStatus {
+    Draft,
+    Verified,
+    Published,
+    Deprecated,
+}
+
+pub fn manifest_status_to_str(st: ManifestStatus) -> str {
+    match st {
+        .Draft => "draft",
+        .Verified => "verified",
+        .Published => "published",
+        .Deprecated => "deprecated",
+    }
+}
+
+pub fn parse_manifest_status(raw: str) -> ManifestStatus fails { yaweb.utils.error.YawebError } {
+    match raw {
+        "draft" => .Draft,
+        "verified" => .Verified,
+        "published" => .Published,
+        "deprecated" => .Deprecated,
+        _ => fail yaweb.utils.error.manifest_validation_error("Invalid manifest status: $raw"),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AuthType {
+    None,
+    Oauth,
+    CookieVault,
+    ApiKey,
+}
+
+pub fn auth_type_to_str(a: AuthType) -> str {
+    match a {
+        .None => "none",
+        .Oauth => "oauth",
+        .CookieVault => "cookie_vault",
+        .ApiKey => "api_key",
+    }
+}
+
+pub fn parse_auth_type(raw: str) -> AuthType fails { yaweb.utils.error.YawebError } {
+    match raw {
+        "none" => .None,
+        "oauth" => .Oauth,
+        "cookie_vault" => .CookieVault,
+        "api_key" => .ApiKey,
+        _ => fail yaweb.utils.error.manifest_validation_error("Invalid auth_type: $raw"),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SiteStatus {
+    Active,
+    Degraded,
+    Paused,
+}
+
+pub fn site_status_to_str(s: SiteStatus) -> str {
+    match s {
+        .Active => "active",
+        .Degraded => "degraded",
+        .Paused => "paused",
+    }
+}
+
+pub fn parse_site_status(raw: str) -> SiteStatus fails { yaweb.utils.error.YawebError } {
+    match raw {
+        "active" => .Active,
+        "degraded" => .Degraded,
+        "paused" => .Paused,
+        _ => fail yaweb.utils.error.manifest_validation_error("Invalid site status: $raw"),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ExecutionMode {
+    Api,
+    Browser,
+}
+
+pub fn execution_mode_to_str(m: ExecutionMode) -> str {
+    match m {
+        .Api => "api",
+        .Browser => "browser",
+    }
+}
+
+pub struct ActionManifest {
+    pub id: str,
+    pub site_id: str,
+    pub action_name: str,
+    pub version: i64,
+    pub side_effect: SideEffect,
+    pub requires_auth: bool,
+    pub status: ManifestStatus,
+    pub input_schema_json: str,
+    pub execution_plan_json: str,
+    pub verify_rules_json: str,
+    pub drift_score: f64,
+    pub created_at: str,
+}
+
+pub fn is_valid_action_name(name: str) -> bool {
+    let n = name.len()
+    if n < 2u64 || n > 64u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    if !(first >= 97u8 && first <= 122u8) {
+        return false
+    }
+    for i in 1..n {
+        let ch = name.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_regex_str(pat: str, context: str) fails { yaweb.utils.error.YawebError } {
+    let _ = regex.compile_pcre(pat) catch {
+        _ => fail yaweb.utils.error.manifest_validation_error("Invalid regex in $context: $pat")
+    }
+}
+
+priv fn validate_property_schema(prop: std.json.Value, prop_name: str) fails { yaweb.utils.error.YawebError } {
+    if !prop.is_object() {
+        fail yaweb.utils.error.manifest_validation_error("Property '$prop_name' schema must be an object")
+    }
+    let typ = if prop.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let valid_type = typ == "string" || typ == "number" || typ == "integer" || typ == "boolean" || typ == "array" || typ == "object"
+    if !valid_type {
+        fail yaweb.utils.error.manifest_validation_error("Property '$prop_name' has invalid type '$typ'")
+    }
+    if prop.get_view("pattern") is .Some(pv) {
+        if pv.as_str() is .Some(pat) {
+            validate_regex_str(pat, "input_schema.properties.$prop_name.pattern")?
+        } else {
+            fail yaweb.utils.error.manifest_validation_error("pattern must be string on '$prop_name'")
+        }
+    }
+    if prop.get_view("enum") is .Some(ev) {
+        if !ev.is_array() || ev.len() == 0u64 {
+            fail yaweb.utils.error.manifest_validation_error("enum must be non-empty array on '$prop_name'")
+        }
+    }
+}
+
+pub fn validate_input_schema_value(schema: std.json.Value) fails { yaweb.utils.error.YawebError } {
+    if !schema.is_object() {
+        fail yaweb.utils.error.manifest_validation_error("input_schema must be a JSON object")
+    }
+    let typ = if schema.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if typ != "object" {
+        fail yaweb.utils.error.manifest_validation_error("input_schema.type must be 'object'")
+    }
+    let props_val = schema.get("properties") catch {
+        _ => std.json.object().finish()
+    }
+    if !props_val.is_object() {
+        fail yaweb.utils.error.manifest_validation_error("input_schema.properties must be an object")
+    }
+    let prop_names: Set<str> = Set.new()
+    match props_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                validate_property_schema(values[i].clone(), k)?
+                let _ = prop_names.insert(move k)
+            }
+        },
+        _ => (),
+    }
+    if schema.get_view("required") is .Some(req_val) {
+        if !req_val.is_array() {
+            fail yaweb.utils.error.manifest_validation_error("input_schema.required must be an array")
+        }
+        for i in 0..req_val.len() {
+            let item = req_val.at(i) catch { _ => std.json.Value.Null }
+            let .Some(req_key) = item.as_str() else {
+                fail yaweb.utils.error.manifest_validation_error("input_schema.required entries must be strings")
+            }
+            if !prop_names.contains(req_key) {
+                fail yaweb.utils.error.manifest_validation_error("Required property '$req_key' is missing from properties")
+            }
+        }
+    }
+}
+
+priv fn validate_locator_value(loc: std.json.Value) fails { yaweb.utils.error.YawebError } {
+    if !loc.is_object() {
+        fail yaweb.utils.error.manifest_validation_error("locator must be an object")
+    }
+    let strat = if loc.get_view("strategy") is .Some(s) { s.as_str() ?? "" } else { "" }
+    match strat {
+        "role" => {
+            let role = if loc.get_view("role") is .Some(r) { r.as_str() ?? "" } else { "" }
+            if role.is_empty() { fail yaweb.utils.error.manifest_validation_error("role locator requires role") }
+        },
+        "label" => {
+            let text = if loc.get_view("text") is .Some(t) { t.as_str() ?? "" } else { "" }
+            if text.is_empty() { fail yaweb.utils.error.manifest_validation_error("label locator requires text") }
+        },
+        "placeholder" => {
+            let text = if loc.get_view("text") is .Some(t) { t.as_str() ?? "" } else { "" }
+            if text.is_empty() { fail yaweb.utils.error.manifest_validation_error("placeholder locator requires text") }
+        },
+        "text" => {
+            let text = if loc.get_view("text") is .Some(t) { t.as_str() ?? "" } else { "" }
+            if text.is_empty() { fail yaweb.utils.error.manifest_validation_error("text locator requires text") }
+        },
+        "testid" => {
+            let tid = if loc.get_view("testId") is .Some(t) { t.as_str() ?? "" } else { "" }
+            if tid.is_empty() { fail yaweb.utils.error.manifest_validation_error("testid locator requires testId") }
+        },
+        "css" => {
+            let sel = if loc.get_view("selector") is .Some(s) { s.as_str() ?? "" } else { "" }
+            if sel.is_empty() { fail yaweb.utils.error.manifest_validation_error("css locator requires selector") }
+        },
+        _ => fail yaweb.utils.error.manifest_validation_error("Unknown locator strategy: $strat"),
+    }
+}
+
+priv fn validate_browser_plan_value(plan: std.json.Value) fails { yaweb.utils.error.YawebError } {
+    let url = if plan.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+    if url.is_empty() {
+        fail yaweb.utils.error.manifest_validation_error("playwright execution_plan requires non-empty url")
+    }
+    if plan.get_view("steps") is .Some(steps) {
+        if !steps.is_array() {
+            fail yaweb.utils.error.manifest_validation_error("playwright execution_plan.steps must be an array")
+        }
+        for i in 0..steps.len() {
+            let step = steps.at(i) catch { _ => std.json.Value.Null }
+            let action = if step.get_view("action") is .Some(a) { a.as_str() ?? "" } else { "" }
+            match action {
+                "goto" => {
+                    let su = if step.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+                    if su.is_empty() { fail yaweb.utils.error.manifest_validation_error("goto step requires url") }
+                },
+                "click" => {
+                    let loc = step.get("locator") catch { _ => fail yaweb.utils.error.manifest_validation_error("click step requires locator") }
+                    validate_locator_value(loc)?
+                },
+                "fill" => {
+                    let loc = step.get("locator") catch { _ => fail yaweb.utils.error.manifest_validation_error("fill step requires locator") }
+                    validate_locator_value(loc)?
+                    if step.get_view("value") is .None { fail yaweb.utils.error.manifest_validation_error("fill step requires value") }
+                },
+                "select" => {
+                    let loc = step.get("locator") catch { _ => fail yaweb.utils.error.manifest_validation_error("select step requires locator") }
+                    validate_locator_value(loc)?
+                    if step.get_view("value") is .None { fail yaweb.utils.error.manifest_validation_error("select step requires value") }
+                },
+                "press" => {
+                    let loc = step.get("locator") catch { _ => fail yaweb.utils.error.manifest_validation_error("press step requires locator") }
+                    validate_locator_value(loc)?
+                    let key = if step.get_view("key") is .Some(k) { k.as_str() ?? "" } else { "" }
+                    if key.is_empty() { fail yaweb.utils.error.manifest_validation_error("press step requires key") }
+                },
+                "wait_for" => (),
+                "extract_text" => {
+                    let loc = step.get("locator") catch { _ => fail yaweb.utils.error.manifest_validation_error("extract_text requires locator") }
+                    validate_locator_value(loc)?
+                    let as_name = if step.get_view("as") is .Some(a) { a.as_str() ?? "" } else { "" }
+                    if as_name.is_empty() { fail yaweb.utils.error.manifest_validation_error("extract_text requires 'as'") }
+                },
+                "extract_attribute" => {
+                    let loc = step.get("locator") catch { _ => fail yaweb.utils.error.manifest_validation_error("extract_attribute requires locator") }
+                    validate_locator_value(loc)?
+                    let attr = if step.get_view("attribute") is .Some(a) { a.as_str() ?? "" } else { "" }
+                    let as_name = if step.get_view("as") is .Some(a) { a.as_str() ?? "" } else { "" }
+                    if attr.is_empty() || as_name.is_empty() {
+                        fail yaweb.utils.error.manifest_validation_error("extract_attribute requires attribute and as")
+                    }
+                },
+                _ => fail yaweb.utils.error.manifest_validation_error("Unknown playwright step action: $action"),
+            }
+        }
+    }
+}
+
+pub fn validate_execution_plan_value(plan: std.json.Value) fails { yaweb.utils.error.YawebError } {
+    if !plan.is_object() {
+        fail yaweb.utils.error.manifest_validation_error("execution_plan must be a JSON object")
+    }
+    let kind = if plan.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+    match kind {
+        "http" => {
+            let method = if plan.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+            let valid_m = method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE" || method == "HEAD"
+            if !valid_m {
+                fail yaweb.utils.error.manifest_validation_error("Invalid HTTP method in execution_plan: $method")
+            }
+            let url = if plan.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+            if url.is_empty() {
+                fail yaweb.utils.error.manifest_validation_error("http execution_plan requires non-empty url")
+            }
+            if plan.get_view("fallback") is .Some(_) {
+                let fb = plan.get("fallback") catch { _ => std.json.Value.Null }
+                let fb_kind = if fb.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+                if fb_kind != "playwright" && fb_kind != "browser" {
+                    fail yaweb.utils.error.manifest_validation_error("http execution_plan.fallback must have kind 'playwright'")
+                }
+                validate_browser_plan_value(fb)?
+            }
+        },
+        "playwright" => validate_browser_plan_value(plan)?,
+        "browser" => validate_browser_plan_value(plan)?,
+        _ => fail yaweb.utils.error.manifest_validation_error("execution_plan.kind must be 'http' or 'playwright'"),
+    }
+}
+
+pub fn validate_verify_rules_value(rules: std.json.Value) fails { yaweb.utils.error.YawebError } {
+    if !rules.is_array() || rules.len() == 0u64 {
+        fail yaweb.utils.error.manifest_validation_error("verify_rules must be a non-empty JSON array")
+    }
+    for i in 0..rules.len() {
+        let rule = rules.at(i) catch { _ => std.json.Value.Null }
+        if !rule.is_object() {
+            fail yaweb.utils.error.manifest_validation_error("Each verify rule must be an object")
+        }
+        let kind = if rule.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+        match kind {
+            "http_status" => {
+                let .Some(exp) = rule.get_view("expected") else {
+                    fail yaweb.utils.error.manifest_validation_error("http_status rule requires expected")
+                }
+                if exp.is_number() {
+                    let code = exp.as_i64() ?? 0i64
+                    if code < 100i64 || code > 599i64 {
+                        fail yaweb.utils.error.manifest_validation_error("http_status expected out of 100..599")
+                    }
+                } else if exp.is_array() {
+                    if exp.len() == 0u64 {
+                        fail yaweb.utils.error.manifest_validation_error("http_status expected array cannot be empty")
+                    }
+                    for j in 0..exp.len() {
+                        let c = (exp.at(j) catch { _ => std.json.Value.Null }).as_i64() ?? 0i64
+                        if c < 100i64 || c > 599i64 {
+                            fail yaweb.utils.error.manifest_validation_error("http_status expected element out of 100..599")
+                        }
+                    }
+                } else {
+                    fail yaweb.utils.error.manifest_validation_error("http_status expected must be number or array")
+                }
+            },
+            "json_path_equals" => {
+                let path = if rule.get_view("path") is .Some(p) { p.as_str() ?? "" } else { "" }
+                if path.is_empty() {
+                    fail yaweb.utils.error.manifest_validation_error("json_path_equals requires non-empty path")
+                }
+                if rule.get_view("expected") is .None {
+                    fail yaweb.utils.error.manifest_validation_error("json_path_equals requires expected")
+                }
+            },
+            "dom_selector_visible" => {
+                let sel = if rule.get_view("selector") is .Some(s) { s.as_str() ?? "" } else { "" }
+                if sel.is_empty() {
+                    fail yaweb.utils.error.manifest_validation_error("dom_selector_visible requires selector")
+                }
+            },
+            "url_matches" => {
+                let pat = if rule.get_view("pattern") is .Some(p) { p.as_str() ?? "" } else { "" }
+                if pat.is_empty() {
+                    fail yaweb.utils.error.manifest_validation_error("url_matches requires non-empty pattern")
+                }
+                validate_regex_str(pat, "verify_rules.url_matches.pattern")?
+            },
+            _ => fail yaweb.utils.error.manifest_validation_error("Unknown verify rule kind: $kind"),
+        }
+    }
+}
+
+pub fn validate_manifest(m: ActionManifest) fails { yaweb.utils.error.YawebError } {
+    if m.site_id.is_empty() {
+        fail yaweb.utils.error.manifest_validation_error("site_id is required")
+    }
+    if !is_valid_action_name(m.action_name) {
+        fail yaweb.utils.error.manifest_validation_error("action_name '${m.action_name}' must be lowercase snake_case starting with a letter (2-64 chars)")
+    }
+    if m.version < 1i64 {
+        fail yaweb.utils.error.manifest_validation_error("version must be >= 1")
+    }
+    if m.drift_score < 0.0 || m.drift_score > 100.0 {
+        fail yaweb.utils.error.manifest_validation_error("drift_score must be within 0..100")
+    }
+    let input_val = std.json.Value.parse(m.input_schema_json) catch {
+        _ => fail yaweb.utils.error.manifest_validation_error("input_schema is not valid JSON")
+    }
+    validate_input_schema_value(input_val)?
+
+    let plan_val = std.json.Value.parse(m.execution_plan_json) catch {
+        _ => fail yaweb.utils.error.manifest_validation_error("execution_plan is not valid JSON")
+    }
+    validate_execution_plan_value(plan_val)?
+
+    let rules_val = std.json.Value.parse(m.verify_rules_json) catch {
+        _ => fail yaweb.utils.error.manifest_validation_error("verify_rules is not valid JSON")
+    }
+    validate_verify_rules_value(rules_val)?
+}
+
+pub fn execution_plan_kind(m: ActionManifest) -> str {
+    let plan = std.json.Value.parse(m.execution_plan_json) catch { _ => return "http" }
+    if plan.get_view("kind") is .Some(k) { k.as_str() ?? "http" } else { "http" }
+}
+
+pub fn input_schema_description(m: ActionManifest) -> str {
+    let schema = std.json.Value.parse(m.input_schema_json) catch { _ => return "" }
+    if schema.get_view("description") is .Some(d) { d.as_str() ?? "" } else { "" }
+}
+
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    yaweb.utils.crypto.canonical_json(a) == yaweb.utils.crypto.canonical_json(b)
+}
+
+pub fn extract_default_input(input_schema_json: str) -> std.json.Value {
+    let out = std.json.object()
+    let schema = std.json.Value.parse(input_schema_json) catch { _ => return out.finish() }
+    let props = schema.get("properties") catch { _ => return out.finish() }
+    match props {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i].get_view("default") is .Some(_) {
+                    let def_val = values[i].get("default") catch { _ => std.json.Value.Null }
+                    out.push(keys[i].clone(), def_val)
+                }
+            }
+        },
+        _ => (),
+    }
+    out.finish()
+}
+
+pub fn validate_action_input(input_schema_json: str, args: std.json.Value) -> std.json.Value fails { yaweb.utils.error.YawebError } {
+    let schema = std.json.Value.parse(input_schema_json) catch {
+        _ => fail yaweb.utils.error.input_validation_error("Invalid input_schema JSON")
+    }
+    if !args.is_object() {
+        fail yaweb.utils.error.input_validation_error("Action arguments must be a JSON object")
+    }
+
+    let props = schema.get("properties") catch { _ => std.json.object().finish() }
+    let allow_extra = if schema.get_view("additionalProperties") is .Some(ap) {
+        ap.as_bool() ?? true
+    } else {
+        true
+    }
+
+    // Build merged result with defaults applied
+    let out = std.json.object()
+    let known_keys: Set<str> = Set.new()
+
+    // Check unknown properties when additionalProperties == false
+    match props {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let _ = known_keys.insert(k.clone())
+                let prop_schema = values[i].clone()
+                let present = args.get_view(k) is .Some(_)
+                let val = if present {
+                    args.get(k) catch { _ => std.json.Value.Null }
+                } else if prop_schema.get_view("default") is .Some(_) {
+                    prop_schema.get("default") catch { _ => std.json.Value.Null }
+                } else {
+                    continue
+                }
+
+                // Type check
+                let typ = if prop_schema.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+                match typ {
+                    "string" => {
+                        let .Some(s) = val.as_str() else {
+                            fail yaweb.utils.error.input_validation_error("Field '$k' must be string")
+                        }
+                        if prop_schema.get_view("minLength") is .Some(ml) {
+                            let min_l = ml.as_u64() ?? 0u64
+                            if s.len() < min_l {
+                                fail yaweb.utils.error.input_validation_error("Field '$k' length < minLength ($min_l)")
+                            }
+                        }
+                        if prop_schema.get_view("maxLength") is .Some(xl) {
+                            let max_l = xl.as_u64() ?? std.u64.MAX
+                            if s.len() > max_l {
+                                fail yaweb.utils.error.input_validation_error("Field '$k' length > maxLength ($max_l)")
+                            }
+                        }
+                        if prop_schema.get_view("pattern") is .Some(pv) {
+                            if pv.as_str() is .Some(pat) {
+                                let pm = regex.compile_pcre(pat) catch {
+                                    _ => fail yaweb.utils.error.input_validation_error("Invalid pattern on field '$k'")
+                                }
+                                let matched = pm.is_match(std.bytes.of_str(s).view_of())
+                                if !matched {
+                                    fail yaweb.utils.error.input_validation_error("Field '$k' does not match pattern /$pat/")
+                                }
+                            }
+                        }
+                    },
+                    "integer" => {
+                        let .Some(n) = val.as_i64() else {
+                            fail yaweb.utils.error.input_validation_error("Field '$k' must be integer")
+                        }
+                        if prop_schema.get_view("minimum") is .Some(mn) {
+                            let min_v = mn.as_f64() ?? -1e308
+                            if n.to_f64() < min_v {
+                                fail yaweb.utils.error.input_validation_error("Field '$k' is below minimum")
+                            }
+                        }
+                        if prop_schema.get_view("maximum") is .Some(mx) {
+                            let max_v = mx.as_f64() ?? 1e308
+                            if n.to_f64() > max_v {
+                                fail yaweb.utils.error.input_validation_error("Field '$k' exceeds maximum")
+                            }
+                        }
+                    },
+                    "number" => {
+                        let .Some(n) = val.as_f64() else {
+                            fail yaweb.utils.error.input_validation_error("Field '$k' must be number")
+                        }
+                        if prop_schema.get_view("minimum") is .Some(mn) {
+                            if n < (mn.as_f64() ?? -1e308) {
+                                fail yaweb.utils.error.input_validation_error("Field '$k' is below minimum")
+                            }
+                        }
+                        if prop_schema.get_view("maximum") is .Some(mx) {
+                            if n > (mx.as_f64() ?? 1e308) {
+                                fail yaweb.utils.error.input_validation_error("Field '$k' exceeds maximum")
+                            }
+                        }
+                    },
+                    "boolean" => {
+                        if !val.is_bool() {
+                            fail yaweb.utils.error.input_validation_error("Field '$k' must be boolean")
+                        }
+                    },
+                    "array" => {
+                        if !val.is_array() {
+                            fail yaweb.utils.error.input_validation_error("Field '$k' must be array")
+                        }
+                    },
+                    "object" => {
+                        if !val.is_object() {
+                            fail yaweb.utils.error.input_validation_error("Field '$k' must be object")
+                        }
+                    },
+                    _ => (),
+                }
+
+                // Enum check
+                if prop_schema.get_view("enum") is .Some(ev) {
+                    let allowed = false
+                    for j in 0..ev.len() {
+                        let opt = ev.at(j) catch { _ => std.json.Value.Null }
+                        if json_values_equal(val.clone(), opt) {
+                            allowed = true
+                            break
+                        }
+                    }
+                    if !allowed {
+                        fail yaweb.utils.error.input_validation_error("Field '$k' value is not in allowed enum")
+                    }
+                }
+
+                out.push(k, val)
+            }
+        },
+        _ => (),
+    }
+
+    // Pass through extra fields or reject if additionalProperties == false
+    match args {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if !known_keys.contains(k) {
+                    if !allow_extra {
+                        fail yaweb.utils.error.input_validation_error("Unexpected property '$k'")
+                    }
+                    out.push(k, values[i].clone())
+                }
+            }
+        },
+        _ => (),
+    }
+
+    let merged = out.finish()
+
+    // Check required fields
+    if schema.get_view("required") is .Some(req_val) {
+        for i in 0..req_val.len() {
+            let item = req_val.at(i) catch { _ => std.json.Value.Null }
+            if item.as_str() is .Some(rk) {
+                if merged.get_view(rk) is .None {
+                    fail yaweb.utils.error.input_validation_error("Missing required property '$rk'")
+                }
+            }
+        }
+    }
+
+    merged
+}
+
+pub fn manifest_to_json(m: ActionManifest) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: m.id.clone() })
+    o.push("site_id", std.json.Value.Str { value: m.site_id.clone() })
+    o.push("action_name", std.json.Value.Str { value: m.action_name.clone() })
+    o.push("version", std.json.Value.from_i64(m.version))
+    o.push("side_effect", std.json.Value.Str { value: side_effect_to_str(m.side_effect) })
+    o.push("requires_auth", std.json.Value.Bool { value: m.requires_auth })
+    o.push("status", std.json.Value.Str { value: manifest_status_to_str(m.status) })
+    let input_v = std.json.Value.parse(m.input_schema_json) catch { _ => std.json.object().finish() }
+    let plan_v = std.json.Value.parse(m.execution_plan_json) catch { _ => std.json.object().finish() }
+    let rules_v = std.json.Value.parse(m.verify_rules_json) catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
+    o.push("input_schema", input_v)
+    o.push("execution_plan", plan_v)
+    o.push("verify_rules", rules_v)
+    o.push("drift_score", std.json.Value.from_f64(m.drift_score))
+    o.push("created_at", std.json.Value.Str { value: m.created_at.clone() })
+    o.finish()
+}

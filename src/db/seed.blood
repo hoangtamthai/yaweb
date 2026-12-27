@@ -1,0 +1,114 @@
+namespace yaweb.db.seed
+
+pub struct SeedResult {
+    pub site_id: str,
+    pub domain: str,
+    pub manifest_ids: Vec<str>,
+    pub database_path: str,
+}
+
+pub fn seed_database(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    base_url: str,
+) -> SeedResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { yaweb.utils.error.YawebError } {
+    let logger = yaweb.utils.logger.new("SEED")
+
+    let site = yaweb.db.queries.upsert_site(
+        mut handle,
+        "demo.yaweb.local",
+        "Yaweb Demo Store",
+        "none",
+        "active",
+    )?
+
+    let _ = yaweb.db.queries.upsert_route_template(mut handle, site.id, "/demo/items/{id}", "$base_url/demo/items/42", false)?
+    let _ = yaweb.db.queries.upsert_route_template(mut handle, site.id, "/demo/bookings", "$base_url/demo/bookings", false)?
+    let _ = yaweb.db.queries.upsert_route_template(mut handle, site.id, "/demo/payments/charge", "$base_url/demo/payments/charge", false)?
+
+    let manifest_ids: Vec<str> = Vec.new()
+
+    // 1. Sample READ action
+    if yaweb.db.queries.get_latest_published_manifest(mut handle, site.domain, "get_item")? is .Some(existing) {
+        manifest_ids.push(existing.manifest.id)
+    } else {
+        let plan_json = r#"{"kind":"http","method":"GET","url":""#
+        plan_json.push("$base_url/demo/items/{{id}}")
+        plan_json.push(r#"","headers":{"Accept":"application/json"},"timeoutMs":10000}"#)
+
+        let read_m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "get_item",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: false,
+            status: .Published,
+            input_schema_json: r#"{"type":"object","description":"Fetch an item from the Yaweb Demo Store by ID","properties":{"id":{"type":"string","description":"Item identifier","default":"42","minLength":1}},"required":["id"],"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.ok","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+        yaweb.utils.logger.log(logger, "Seeded read action: ${site.domain}.get_item (${read_m.id})")
+        manifest_ids.push(read_m.id)
+    }
+
+    // 2. Sample WRITE_REVERSIBLE action
+    if yaweb.db.queries.get_latest_published_manifest(mut handle, site.domain, "create_booking")? is .Some(existing) {
+        manifest_ids.push(existing.manifest.id)
+    } else {
+        let plan_json = r#"{"kind":"http","method":"POST","url":""#
+        plan_json.push("$base_url/demo/bookings")
+        plan_json.push(r#"","headers":{"Accept":"application/json"},"contentType":"json","body":{"guest_name":"{{guest_name}}","date":"{{date}}","guests":"{{guests}}"},"timeoutMs":10000}"#)
+
+        let write_m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "create_booking",
+            version: 1i64,
+            side_effect: .WriteReversible,
+            requires_auth: false,
+            status: .Published,
+            input_schema_json: r#"{"type":"object","description":"Create a reservation booking in the Yaweb Demo Store","properties":{"guest_name":{"type":"string","description":"Full name of the guest","minLength":1},"date":{"type":"string","description":"Reservation date in YYYY-MM-DD format","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"guests":{"type":"integer","description":"Number of guests","minimum":1,"maximum":20,"default":2}},"required":["guest_name","date"],"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"http_status","expected":[200,201]},{"kind":"json_path_equals","path":"$.status","expected":"confirmed"}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+        yaweb.utils.logger.log(logger, "Seeded write action: ${site.domain}.create_booking (${write_m.id})")
+        manifest_ids.push(write_m.id)
+    }
+
+    // 3. Sample WRITE_IRREVERSIBLE action
+    if yaweb.db.queries.get_latest_published_manifest(mut handle, site.domain, "charge_payment")? is .Some(existing) {
+        manifest_ids.push(existing.manifest.id)
+    } else {
+        let plan_json = r#"{"kind":"http","method":"POST","url":""#
+        plan_json.push("$base_url/demo/payments/charge")
+        plan_json.push(r#"","contentType":"json","body":{"order_id":"{{order_id}}","amount_cents":"{{amount_cents}}","currency":"{{currency}}"},"timeoutMs":10000}"#)
+
+        let charge_m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "charge_payment",
+            version: 1i64,
+            side_effect: .WriteIrreversible,
+            requires_auth: false,
+            status: .Published,
+            input_schema_json: r#"{"type":"object","description":"Submit an irreversible payment charge (requires explicit approval token)","properties":{"order_id":{"type":"string","description":"Order ID to charge","minLength":1},"amount_cents":{"type":"integer","description":"Charge amount in cents","minimum":1},"currency":{"type":"string","enum":["USD","EUR","GBP"],"default":"USD"}},"required":["order_id","amount_cents"],"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"http_status","expected":[200,201]},{"kind":"json_path_equals","path":"$.charged","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+        yaweb.utils.logger.log(logger, "Seeded irreversible action: ${site.domain}.charge_payment (${charge_m.id})")
+        manifest_ids.push(charge_m.id)
+    }
+
+    SeedResult {
+        site_id: site.id,
+        domain: site.domain,
+        manifest_ids: move manifest_ids,
+        database_path: handle.path.clone(),
+    }
+}

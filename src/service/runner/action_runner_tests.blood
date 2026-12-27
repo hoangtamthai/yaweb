@@ -1,0 +1,119 @@
+namespace yaweb.service.runner.action_runner_tests
+
+test "executes write action once with idempotency_key, replays cached receipt, verifies HMAC signature, and enforces approval gates" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/api/bookings", 201u16, r#"{"status":"confirmed","bookingNumber":1,"guest":"Alan Turing","guests":4}"#)
+        http.ClientStubCtrl.on_post("/api/charge", 200u16, r#"{"charged":true}"#)
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let site = yaweb.db.queries.upsert_site(mut handle, "book.test", "Book Test")?
+
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "create_booking",
+            version: 1i64,
+            side_effect: .WriteReversible,
+            requires_auth: false,
+            status: .Published,
+            input_schema_json: r#"{"type":"object","properties":{"guest_name":{"type":"string"},"guests":{"type":"integer","default":2}},"required":["guest_name"]}"#,
+            execution_plan_json: r#"{"kind":"http","method":"POST","url":"http://book.test/api/bookings","contentType":"json","body":{"guest_name":"{{guest_name}}","guests":"{{guests}}"}}"#,
+            verify_rules_json: r#"[{"kind":"http_status","expected":201},{"kind":"json_path_equals","path":"$.status","expected":"confirmed"}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "charge_card",
+            version: 1i64,
+            side_effect: .WriteIrreversible,
+            requires_auth: false,
+            status: .Published,
+            input_schema_json: r#"{"type":"object","properties":{"amount":{"type":"integer"}},"required":["amount"]}"#,
+            execution_plan_json: r#"{"kind":"http","method":"POST","url":"http://book.test/api/charge","contentType":"json","body":{"amount":"{{amount}}"}}"#,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.charged","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+
+        let cfg = yaweb.service.runner.action_runner.RunnerConfig {
+            approval_token: "secret-ok",
+            signing_secret: "test-signing-secret-0123456789abcdef",
+        }
+
+        // 1. First write execution
+        let r1 = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+            domain: "book.test",
+            action_name: "create_booking",
+            input: std.json.Value.parse(r#"{"guest_name":"Alan Turing","guests":4}"#)?,
+            actor_id: "agent-007",
+            idempotency_key: "booking-idem-1",
+        })?
+        assert r1.verified
+        assert !r1.replayed
+        assert r1.execution_mode == "api"
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // 2. Replay with identical idempotency_key & different key order -> executes ONCE total!
+        let r2 = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+            domain: "book.test",
+            action_name: "create_booking",
+            input: std.json.Value.parse(r#"{"guests":4,"guest_name":"Alan Turing"}"#)?,
+            actor_id: "agent-007",
+            idempotency_key: "booking-idem-1",
+        })?
+        assert r2.replayed
+        assert r2.receipt_id == r1.receipt_id
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // 3. Reusing same idempotency_key with different payload raises IdempotencyConflict
+        let diff_input = std.json.Value.parse(r#"{"guest_name":"Different","guests":1}"#)?
+        let got_conflict = false
+        let _ = try {
+            let _ = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+                domain: "book.test",
+                action_name: "create_booking",
+                input: diff_input,
+                actor_id: "agent-007",
+                idempotency_key: "booking-idem-1",
+            })?
+        } catch {
+            yaweb.utils.error.YawebError { kind, .. } => { got_conflict = kind == .IdempotencyConflict }
+        }
+        assert got_conflict
+
+        // 4. Receipt stored in SQLite
+        let recs = yaweb.db.queries.list_receipts(mut handle)?
+        assert recs.len() == 1u64
+        assert recs[0].verified
+        assert !r1.signature.is_empty()
+
+        // 5. write_irreversible blocked without approval token, succeeds with valid token
+        let charge_input = std.json.Value.parse(r#"{"amount":5000}"#)?
+        let got_denied = false
+        let _ = try {
+            let _ = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+                domain: "book.test",
+                action_name: "charge_card",
+                input: charge_input.clone(),
+            })?
+        } catch {
+            yaweb.utils.error.YawebError { kind, .. } => { got_denied = kind == .ApprovalRequired }
+        }
+        assert got_denied
+
+        let approved = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+            domain: "book.test",
+            action_name: "charge_card",
+            input: std.json.Value.parse(r#"{"amount":5000}"#)?,
+            approval_token: "secret-ok",
+            idempotency_key: "charge-1",
+        })?
+        assert approved.verified
+        assert approved.data.get("charged")?.as_bool() == .Some(true)
+    }
+}

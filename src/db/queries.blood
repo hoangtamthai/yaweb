@@ -1,0 +1,852 @@
+namespace yaweb.db.queries
+
+pub struct ManifestWithSite {
+    pub manifest: yaweb.lib.manifest_schema.ActionManifest,
+    pub site: yaweb.db.schema.sites.SiteRow,
+}
+
+pub struct DashboardStats {
+    pub total_sites: i64,
+    pub total_routes: i64,
+    pub total_manifests: i64,
+    pub published_manifests: i64,
+    pub draft_manifests: i64,
+    pub total_receipts: i64,
+    pub verified_receipts: i64,
+    pub failed_receipts: i64,
+    pub total_drift_checks: i64,
+    pub failed_drift_checks: i64,
+}
+
+pub enum IdempotencyAcquireResult {
+    Acquired,
+    Completed { response_json: str },
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let lo = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(lo)
+    }
+    b.to_str() catch { _ => s.clone() }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rows.cell(row, col) is .Some(v) {
+        return v.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    if rows.cell(row, col) is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rows.cell(row, col) is .Some(v) {
+        return v.as_i64() ?? 0i64
+    }
+    0i64
+}
+
+priv fn cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rows.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(f) { return f }
+        if v.as_i64() is .Some(n) { return n.to_f64() }
+    }
+    0.0
+}
+
+priv fn row_to_site(rows: bsqlite.RowSet, row: u64, offset: u64) -> yaweb.db.schema.sites.SiteRow {
+    yaweb.db.schema.sites.SiteRow {
+        id: cell_str(rows, row, offset + 0u64),
+        domain: cell_str(rows, row, offset + 1u64),
+        display_name: cell_str(rows, row, offset + 2u64),
+        auth_type: cell_str(rows, row, offset + 3u64),
+        status: cell_str(rows, row, offset + 4u64),
+        created_at: cell_str(rows, row, offset + 5u64),
+        updated_at: cell_str(rows, row, offset + 6u64),
+    }
+}
+
+priv fn row_to_manifest(rows: bsqlite.RowSet, row: u64, offset: u64) -> yaweb.lib.manifest_schema.ActionManifest fails { yaweb.utils.error.YawebError } {
+    let raw = yaweb.db.schema.action_manifests.ActionManifestRow {
+        id: cell_str(rows, row, offset + 0u64),
+        site_id: cell_str(rows, row, offset + 1u64),
+        action_name: cell_str(rows, row, offset + 2u64),
+        version: cell_i64(rows, row, offset + 3u64),
+        side_effect: cell_str(rows, row, offset + 4u64),
+        requires_auth: cell_i64(rows, row, offset + 5u64),
+        status: cell_str(rows, row, offset + 6u64),
+        input_schema: cell_str(rows, row, offset + 7u64),
+        execution_plan: cell_str(rows, row, offset + 8u64),
+        verify_rules: cell_str(rows, row, offset + 9u64),
+        drift_score: cell_f64(rows, row, offset + 10u64),
+        created_at: cell_str(rows, row, offset + 11u64),
+    }
+    yaweb.db.schema.action_manifests.to_manifest(raw)?
+}
+
+// ---------------- SITES ----------------
+
+pub fn get_site_by_id(mut handle: yaweb.db.client.DatabaseHandle, id: str) -> Option<yaweb.db.schema.sites.SiteRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    let rows = handle.db.query_params(
+        "SELECT id, domain, display_name, auth_type, status, created_at, updated_at FROM sites WHERE id = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Query get_site_by_id failed") }
+    if rows.is_empty() { return .None }
+    .Some(row_to_site(rows, 0u64, 0u64))
+}
+
+pub fn get_site_by_domain(mut handle: yaweb.db.client.DatabaseHandle, domain: str) -> Option<yaweb.db.schema.sites.SiteRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let norm = ascii_lower(domain.trim())
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(norm)]
+    let rows = handle.db.query_params(
+        "SELECT id, domain, display_name, auth_type, status, created_at, updated_at FROM sites WHERE domain = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Query get_site_by_domain failed") }
+    if rows.is_empty() { return .None }
+    .Some(row_to_site(rows, 0u64, 0u64))
+}
+
+pub fn upsert_site(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    domain: str,
+    display_name: str,
+    auth_type: str = "none",
+    status: str = "active",
+    explicit_id: str = "",
+) -> yaweb.db.schema.sites.SiteRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { yaweb.utils.error.YawebError } {
+    yaweb.db.client.sync_clock(mut handle)
+    let norm = ascii_lower(domain.trim())
+    if get_site_by_domain(mut handle, norm)? is .Some(existing) {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(display_name),
+            bsqlite.OwnedVal.text(auth_type),
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.text(existing.id),
+        ]
+        let _ = handle.db.exec_params(
+            "UPDATE sites SET display_name = ?, auth_type = ?, status = ?, updated_at = datetime('now') WHERE id = ?",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to update site") }
+        let .Some(updated) = get_site_by_id(mut handle, existing.id)? else {
+            fail yaweb.utils.error.database_error("Failed to reload updated site")
+        }
+        return updated
+    }
+
+    let id = if explicit_id.is_empty() { yaweb.utils.crypto.random_uuid() } else { explicit_id.clone() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(norm),
+        bsqlite.OwnedVal.text(display_name),
+        bsqlite.OwnedVal.text(auth_type),
+        bsqlite.OwnedVal.text(status),
+    ]
+    let _ = handle.db.exec_params(
+        "INSERT INTO sites (id, domain, display_name, auth_type, status) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to insert site") }
+    let .Some(created) = get_site_by_id(mut handle, id)? else {
+        fail yaweb.utils.error.database_error("Failed to reload inserted site")
+    }
+    created
+}
+
+pub fn list_sites(mut handle: yaweb.db.client.DatabaseHandle) -> Vec<yaweb.db.schema.sites.SiteRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let rows = handle.db.query(
+        "SELECT id, domain, display_name, auth_type, status, created_at, updated_at FROM sites ORDER BY domain ASC",
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to list sites") }
+    let out: Vec<yaweb.db.schema.sites.SiteRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(row_to_site(rows, i, 0u64))
+    }
+    out
+}
+
+pub fn update_site_status(mut handle: yaweb.db.client.DatabaseHandle, site_id: str, status: str) needs { std.sys.Fs, std.sys.Clock } fails { yaweb.utils.error.YawebError } {
+    yaweb.db.client.sync_clock(mut handle)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.text(site_id)]
+    let _ = handle.db.exec_params(
+        "UPDATE sites SET status = ?, updated_at = datetime('now') WHERE id = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to update site status") }
+}
+
+// ---------------- ROUTE TEMPLATES ----------------
+
+pub fn upsert_route_template(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id: str,
+    pattern: str,
+    sample_url: str,
+    requires_auth: bool = false,
+) -> yaweb.db.schema.route_templates.RouteTemplateRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { yaweb.utils.error.YawebError } {
+    yaweb.db.client.sync_clock(mut handle)
+    let now_str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let req_int: i64 = if requires_auth { 1i64 } else { 0i64 }
+
+    let check_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(site_id), bsqlite.OwnedVal.text(pattern)]
+    let existing = handle.db.query_params(
+        "SELECT id FROM route_templates WHERE site_id = ? AND pattern = ?",
+        check_params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to query route template") }
+
+    if !existing.is_empty() {
+        let id = cell_str(existing, 0u64, 0u64)
+        let upd: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(sample_url),
+            bsqlite.OwnedVal.Int(req_int),
+            bsqlite.OwnedVal.text(now_str),
+            bsqlite.OwnedVal.text(id),
+        ]
+        let _ = handle.db.exec_params(
+            "UPDATE route_templates SET sample_url = ?, requires_auth = ?, last_crawled_at = ? WHERE id = ?",
+            upd.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to update route template") }
+        return yaweb.db.schema.route_templates.RouteTemplateRow {
+            id: id,
+            site_id: site_id.clone(),
+            pattern: pattern.clone(),
+            sample_url: sample_url.clone(),
+            requires_auth: requires_auth,
+            last_crawled_at: now_str,
+        }
+    }
+
+    let id = yaweb.utils.crypto.random_uuid()
+    let ins: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(site_id),
+        bsqlite.OwnedVal.text(pattern),
+        bsqlite.OwnedVal.text(sample_url),
+        bsqlite.OwnedVal.Int(req_int),
+        bsqlite.OwnedVal.text(now_str),
+    ]
+    let _ = handle.db.exec_params(
+        "INSERT INTO route_templates (id, site_id, pattern, sample_url, requires_auth, last_crawled_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ins.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to insert route template") }
+
+    yaweb.db.schema.route_templates.RouteTemplateRow {
+        id: id,
+        site_id: site_id.clone(),
+        pattern: pattern.clone(),
+        sample_url: sample_url.clone(),
+        requires_auth: requires_auth,
+        last_crawled_at: now_str,
+    }
+}
+
+pub fn list_route_templates_by_site(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id: str,
+) -> Vec<yaweb.db.schema.route_templates.RouteTemplateRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(site_id)]
+    let rows = handle.db.query_params(
+        "SELECT id, site_id, pattern, sample_url, requires_auth, last_crawled_at FROM route_templates WHERE site_id = ? ORDER BY pattern ASC",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to list route templates") }
+    let out: Vec<yaweb.db.schema.route_templates.RouteTemplateRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(yaweb.db.schema.route_templates.RouteTemplateRow {
+            id: cell_str(rows, i, 0u64),
+            site_id: cell_str(rows, i, 1u64),
+            pattern: cell_str(rows, i, 2u64),
+            sample_url: cell_str(rows, i, 3u64),
+            requires_auth: cell_i64(rows, i, 4u64) != 0i64,
+            last_crawled_at: cell_str(rows, i, 5u64),
+        })
+    }
+    out
+}
+
+// ---------------- ACTION MANIFESTS ----------------
+
+pub fn get_next_manifest_version(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id: str,
+    action_name: str,
+) -> i64 needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(site_id), bsqlite.OwnedVal.text(action_name)]
+    let rows = handle.db.query_params(
+        "SELECT COALESCE(MAX(version), 0) FROM action_manifests WHERE site_id = ? AND action_name = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to compute next manifest version") }
+    if rows.is_empty() { return 1i64 }
+    cell_i64(rows, 0u64, 0u64) + 1i64
+}
+
+pub fn get_manifest_by_id(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id: str,
+) -> Option<yaweb.lib.manifest_schema.ActionManifest> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(manifest_id)]
+    let rows = handle.db.query_params(
+        "SELECT id, site_id, action_name, version, side_effect, requires_auth, status, input_schema, execution_plan, verify_rules, drift_score, created_at FROM action_manifests WHERE id = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to query manifest by id") }
+    if rows.is_empty() { return .None }
+    .Some(row_to_manifest(rows, 0u64, 0u64)?)
+}
+
+pub fn get_manifest_with_site_by_id(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id: str,
+) -> Option<ManifestWithSite> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(manifest_id)]
+    let rows = handle.db.query_params(
+        "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE m.id = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to query manifest with site") }
+    if rows.is_empty() { return .None }
+    .Some(ManifestWithSite {
+        manifest: row_to_manifest(rows, 0u64, 0u64)?,
+        site: row_to_site(rows, 0u64, 12u64),
+    })
+}
+
+pub fn insert_action_manifest(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    m: yaweb.lib.manifest_schema.ActionManifest,
+) -> yaweb.lib.manifest_schema.ActionManifest needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { yaweb.utils.error.YawebError } {
+    yaweb.lib.manifest_schema.validate_manifest(m)?
+    yaweb.db.client.sync_clock(mut handle)
+    let id = if m.id.is_empty() { yaweb.utils.crypto.random_uuid() } else { m.id.clone() }
+    let req_int: i64 = if m.requires_auth { 1i64 } else { 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(m.site_id),
+        bsqlite.OwnedVal.text(m.action_name),
+        bsqlite.OwnedVal.Int(m.version),
+        bsqlite.OwnedVal.text(yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect)),
+        bsqlite.OwnedVal.Int(req_int),
+        bsqlite.OwnedVal.text(yaweb.lib.manifest_schema.manifest_status_to_str(m.status)),
+        bsqlite.OwnedVal.text(m.input_schema_json),
+        bsqlite.OwnedVal.text(m.execution_plan_json),
+        bsqlite.OwnedVal.text(m.verify_rules_json),
+        bsqlite.OwnedVal.Real(m.drift_score),
+    ]
+    let _ = handle.db.exec_params(
+        "INSERT INTO action_manifests (id, site_id, action_name, version, side_effect, requires_auth, status, input_schema, execution_plan, verify_rules, drift_score) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to insert action_manifest (duplicate version or invalid site_id)") }
+
+    let .Some(created) = get_manifest_by_id(mut handle, id)? else {
+        fail yaweb.utils.error.database_error("Failed to reload inserted manifest")
+    }
+    created
+}
+
+pub fn get_latest_published_manifest(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    domain: str,
+    action_name: str,
+) -> Option<ManifestWithSite> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let norm = ascii_lower(domain.trim())
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(norm), bsqlite.OwnedVal.text(action_name)]
+    let rows = handle.db.query_params(
+        "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE s.domain = ? AND m.action_name = ? AND m.status = 'published' ORDER BY m.version DESC LIMIT 1",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to query published manifest") }
+    if rows.is_empty() { return .None }
+    .Some(ManifestWithSite {
+        manifest: row_to_manifest(rows, 0u64, 0u64)?,
+        site: row_to_site(rows, 0u64, 12u64),
+    })
+}
+
+pub fn list_published_manifests_with_site(
+    mut handle: yaweb.db.client.DatabaseHandle,
+) -> Vec<ManifestWithSite> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let rows = handle.db.query(
+        "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE m.status = 'published' ORDER BY s.domain ASC, m.action_name ASC, m.version DESC",
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to list published manifests") }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<ManifestWithSite> = Vec.new()
+    for i in 0..rows.len() {
+        let m = row_to_manifest(rows, i, 0u64)?
+        let s = row_to_site(rows, i, 12u64)
+        let key = "${s.domain}.${m.action_name}"
+        if !seen.contains(key) {
+            let _ = seen.insert(move key)
+            out.push(ManifestWithSite { manifest: move m, site: move s })
+        }
+    }
+    out
+}
+
+pub fn list_manifests(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    domain_filter: str = "",
+    status_filter: str = "",
+) -> Vec<ManifestWithSite> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let has_domain = !domain_filter.trim().is_empty()
+    let has_status = !status_filter.trim().is_empty()
+
+    let rows = if has_domain && has_status {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(ascii_lower(domain_filter.trim())),
+            bsqlite.OwnedVal.text(status_filter.trim()),
+        ]
+        handle.db.query_params(
+            "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE s.domain = ? AND m.status = ? ORDER BY m.created_at DESC, m.version DESC",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list filtered manifests") }
+    } else if has_domain {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ascii_lower(domain_filter.trim()))]
+        handle.db.query_params(
+            "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE s.domain = ? ORDER BY m.created_at DESC, m.version DESC",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list domain manifests") }
+    } else if has_status {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(status_filter.trim())]
+        handle.db.query_params(
+            "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE m.status = ? ORDER BY m.created_at DESC, m.version DESC",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list status manifests") }
+    } else {
+        handle.db.query(
+            "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id ORDER BY m.created_at DESC, m.version DESC",
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list manifests") }
+    }
+
+    let out: Vec<ManifestWithSite> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(ManifestWithSite {
+            manifest: row_to_manifest(rows, i, 0u64)?,
+            site: row_to_site(rows, i, 12u64),
+        })
+    }
+    out
+}
+
+pub fn list_read_only_manifests_with_site(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    include_drafts: bool = false,
+) -> Vec<ManifestWithSite> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let sql = if include_drafts {
+        "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE m.side_effect = 'read' ORDER BY s.domain ASC, m.action_name ASC, m.version DESC"
+    } else {
+        "SELECT m.id, m.site_id, m.action_name, m.version, m.side_effect, m.requires_auth, m.status, m.input_schema, m.execution_plan, m.verify_rules, m.drift_score, m.created_at, s.id, s.domain, s.display_name, s.auth_type, s.status, s.created_at, s.updated_at FROM action_manifests m INNER JOIN sites s ON m.site_id = s.id WHERE m.side_effect = 'read' AND m.status = 'published' ORDER BY s.domain ASC, m.action_name ASC, m.version DESC"
+    }
+    let rows = handle.db.query(sql) catch {
+        _ => fail yaweb.utils.error.database_error("Failed to list read-only manifests")
+    }
+    let out: Vec<ManifestWithSite> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(ManifestWithSite {
+            manifest: row_to_manifest(rows, i, 0u64)?,
+            site: row_to_site(rows, i, 12u64),
+        })
+    }
+    out
+}
+
+pub fn update_manifest_status(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id: str,
+    status: yaweb.lib.manifest_schema.ManifestStatus,
+) -> yaweb.lib.manifest_schema.ActionManifest needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let .Some(existing) = get_manifest_by_id(mut handle, manifest_id)? else {
+        fail yaweb.utils.error.manifest_not_found_error("Manifest '$manifest_id' not found")
+    }
+    let status_str = yaweb.lib.manifest_schema.manifest_status_to_str(status)
+    let is_pub = status == .Published
+
+    let _ = handle.db.transaction_immediate { mut tx =>
+        if is_pub {
+            let dep_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(existing.site_id),
+                bsqlite.OwnedVal.text(existing.action_name),
+                bsqlite.OwnedVal.text(manifest_id),
+            ]
+            let _ = tx.exec_params(
+                "UPDATE action_manifests SET status = 'deprecated' WHERE site_id = ? AND action_name = ? AND status = 'published' AND id != ?",
+                dep_params.view_of(),
+            )?
+        }
+        let upd: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(status_str),
+            bsqlite.OwnedVal.text(manifest_id),
+        ]
+        let _ = tx.exec_params(
+            "UPDATE action_manifests SET status = ? WHERE id = ?",
+            upd.view_of(),
+        )?
+    } catch { _ => fail yaweb.utils.error.database_error("Failed to update manifest status") }
+
+    let .Some(updated) = get_manifest_by_id(mut handle, manifest_id)? else {
+        fail yaweb.utils.error.manifest_not_found_error("Manifest '$manifest_id' missing after update")
+    }
+    updated
+}
+
+pub fn update_manifest_drift_score(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id: str,
+    drift_score: f64,
+) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let clamped = if drift_score < 0.0 { 0.0 } else if drift_score > 100.0 { 100.0 } else { drift_score }
+    let rounded = (clamped * 100.0).to_i64().to_f64() / 100.0
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Real(rounded),
+        bsqlite.OwnedVal.text(manifest_id),
+    ]
+    let _ = handle.db.exec_params(
+        "UPDATE action_manifests SET drift_score = ? WHERE id = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to update drift_score") }
+}
+
+// ---------------- IDEMPOTENCY KEYS (IMMEDIATE TRANSACTION) ----------------
+
+pub fn acquire_idempotency_lock(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    key: str,
+    manifest_id: str,
+    request_hash: str,
+    ttl_seconds: i64,
+) -> IdempotencyAcquireResult needs { std.sys.Fs, std.sys.Clock } fails { yaweb.utils.error.YawebError } {
+    yaweb.db.client.sync_clock(mut handle)
+    let now_ts = std.sys.Clock.wall()
+    let now_iso = std.time.format_rfc3339(now_ts)
+    let exp_ts = std.time.add(now_ts, std.time.seconds(ttl_seconds)) catch { _ => now_ts }
+    let exp_iso = std.time.format_rfc3339(exp_ts)
+
+    let res = handle.db.transaction_immediate { mut tx =>
+        let del_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(key),
+            bsqlite.OwnedVal.text(now_iso),
+        ]
+        let _ = tx.exec_params(
+            "DELETE FROM idempotency_keys WHERE key = ? AND expires_at <= ?",
+            del_params.view_of(),
+        )?
+
+        let sel_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+        let existing = tx.query_params(
+            "SELECT manifest_id, request_hash, status, response_json FROM idempotency_keys WHERE key = ?",
+            sel_params.view_of(),
+        )?
+
+        if !existing.is_empty() {
+            let ex_manifest = cell_str(existing, 0u64, 0u64)
+            let ex_hash = cell_str(existing, 0u64, 1u64)
+            let ex_status = cell_str(existing, 0u64, 2u64)
+            let ex_resp = cell_str(existing, 0u64, 3u64)
+
+            if ex_manifest != manifest_id || ex_hash != request_hash {
+                fail yaweb.utils.error.idempotency_conflict_error("Idempotency key '$key' was already used with a different manifest or payload")
+            }
+            if ex_status == "completed" {
+                return IdempotencyAcquireResult.Completed { response_json: if ex_resp.is_empty() { "{}" } else { ex_resp } }
+            }
+            if ex_status == "in_progress" {
+                fail yaweb.utils.error.idempotency_in_progress_error("Action with idempotency key '$key' is currently in progress; retry shortly")
+            }
+            // Previously failed -> reset lock to in_progress
+            let upd: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(exp_iso), bsqlite.OwnedVal.text(key)]
+            let _ = tx.exec_params(
+                "UPDATE idempotency_keys SET status = 'in_progress', response_json = NULL, expires_at = ? WHERE key = ?",
+                upd.view_of(),
+            )?
+            return IdempotencyAcquireResult.Acquired
+        }
+
+        let ins: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(key),
+            bsqlite.OwnedVal.text(manifest_id),
+            bsqlite.OwnedVal.text(request_hash),
+            bsqlite.OwnedVal.text(exp_iso),
+        ]
+        let _ = tx.exec_params(
+            "INSERT INTO idempotency_keys (key, manifest_id, request_hash, status, response_json, expires_at) VALUES (?, ?, ?, 'in_progress', NULL, ?)",
+            ins.view_of(),
+        )?
+        IdempotencyAcquireResult.Acquired
+    } catch {
+        yaweb.utils.error.YawebError { kind, message, status_code } => fail yaweb.utils.error.YawebError { kind, message, status_code },
+        _ => fail yaweb.utils.error.database_error("Idempotency transaction failed"),
+    }
+    res
+}
+
+pub fn complete_idempotency_key(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    key: str,
+    response_json: str,
+) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(response_json), bsqlite.OwnedVal.text(key)]
+    let _ = handle.db.exec_params(
+        "UPDATE idempotency_keys SET status = 'completed', response_json = ? WHERE key = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to complete idempotency key") }
+}
+
+pub fn fail_idempotency_key(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    key: str,
+    error_json: str = "",
+) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let val = if error_json.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(error_json) }
+    let params: Vec<bsqlite.OwnedVal> = [val, bsqlite.OwnedVal.text(key)]
+    let _ = handle.db.exec_params(
+        "UPDATE idempotency_keys SET status = 'failed', response_json = ? WHERE key = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to fail idempotency key") }
+}
+
+// ---------------- EXECUTION RECEIPTS ----------------
+
+pub fn insert_execution_receipt(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    receipt_id: str,
+    manifest_id: str,
+    manifest_ver: i64,
+    idempotency_key: Option<str>,
+    actor_id: str,
+    input_hash: str,
+    execution_mode: str,
+    verified: bool,
+    verify_details_json: str,
+    duration_ms: i64,
+    error_message: Option<str>,
+) -> yaweb.db.schema.execution_receipts.ExecutionReceiptRow needs { std.sys.Fs, std.sys.Clock } fails { yaweb.utils.error.YawebError } {
+    yaweb.db.client.sync_clock(mut handle)
+    let idem_val = match idempotency_key {
+        .Some(k) => bsqlite.OwnedVal.text(k),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let err_val = match error_message {
+        .Some(e) => bsqlite.OwnedVal.text(e),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let ver_int: i64 = if verified { 1i64 } else { 0i64 }
+    let dur = if duration_ms < 0i64 { 0i64 } else { duration_ms }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(receipt_id),
+        bsqlite.OwnedVal.text(manifest_id),
+        bsqlite.OwnedVal.Int(manifest_ver),
+        idem_val,
+        bsqlite.OwnedVal.text(actor_id),
+        bsqlite.OwnedVal.text(input_hash),
+        bsqlite.OwnedVal.text(execution_mode),
+        bsqlite.OwnedVal.Int(ver_int),
+        bsqlite.OwnedVal.text(verify_details_json),
+        bsqlite.OwnedVal.Int(dur),
+        err_val,
+    ]
+    let _ = handle.db.exec_params(
+        "INSERT INTO execution_receipts (id, manifest_id, manifest_ver, idempotency_key, actor_id, input_hash, execution_mode, verified, verify_details, duration_ms, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to insert execution receipt") }
+
+    let .Some(created) = get_receipt_by_id(mut handle, receipt_id)? else {
+        fail yaweb.utils.error.database_error("Failed to reload inserted receipt")
+    }
+    created
+}
+
+pub fn get_receipt_by_id(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    id: str,
+) -> Option<yaweb.db.schema.execution_receipts.ExecutionReceiptRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    let rows = handle.db.query_params(
+        "SELECT id, manifest_id, manifest_ver, idempotency_key, actor_id, input_hash, execution_mode, verified, verify_details, duration_ms, error_message, created_at FROM execution_receipts WHERE id = ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to get receipt by id") }
+    if rows.is_empty() { return .None }
+    .Some(yaweb.db.schema.execution_receipts.ExecutionReceiptRow {
+        id: cell_str(rows, 0u64, 0u64),
+        manifest_id: cell_str(rows, 0u64, 1u64),
+        manifest_ver: cell_i64(rows, 0u64, 2u64),
+        idempotency_key: cell_opt_str(rows, 0u64, 3u64),
+        actor_id: cell_str(rows, 0u64, 4u64),
+        input_hash: cell_str(rows, 0u64, 5u64),
+        execution_mode: cell_str(rows, 0u64, 6u64),
+        verified: cell_i64(rows, 0u64, 7u64) != 0i64,
+        verify_details_json: cell_str(rows, 0u64, 8u64),
+        duration_ms: cell_i64(rows, 0u64, 9u64),
+        error_message: cell_opt_str(rows, 0u64, 10u64),
+        created_at: cell_str(rows, 0u64, 11u64),
+    })
+}
+
+pub fn list_receipts(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id_filter: str = "",
+    limit: i64 = 50i64,
+) -> Vec<yaweb.db.schema.execution_receipts.ExecutionReceiptRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let rows = if !manifest_id_filter.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(manifest_id_filter), bsqlite.OwnedVal.Int(limit)]
+        handle.db.query_params(
+            "SELECT id, manifest_id, manifest_ver, idempotency_key, actor_id, input_hash, execution_mode, verified, verify_details, duration_ms, error_message, created_at FROM execution_receipts WHERE manifest_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list filtered receipts") }
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+        handle.db.query_params(
+            "SELECT id, manifest_id, manifest_ver, idempotency_key, actor_id, input_hash, execution_mode, verified, verify_details, duration_ms, error_message, created_at FROM execution_receipts ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list receipts") }
+    }
+
+    let out: Vec<yaweb.db.schema.execution_receipts.ExecutionReceiptRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(yaweb.db.schema.execution_receipts.ExecutionReceiptRow {
+            id: cell_str(rows, i, 0u64),
+            manifest_id: cell_str(rows, i, 1u64),
+            manifest_ver: cell_i64(rows, i, 2u64),
+            idempotency_key: cell_opt_str(rows, i, 3u64),
+            actor_id: cell_str(rows, i, 4u64),
+            input_hash: cell_str(rows, i, 5u64),
+            execution_mode: cell_str(rows, i, 6u64),
+            verified: cell_i64(rows, i, 7u64) != 0i64,
+            verify_details_json: cell_str(rows, i, 8u64),
+            duration_ms: cell_i64(rows, i, 9u64),
+            error_message: cell_opt_str(rows, i, 10u64),
+            created_at: cell_str(rows, i, 11u64),
+        })
+    }
+    out
+}
+
+// ---------------- DRIFT CHECKS ----------------
+
+pub fn insert_drift_check(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id: str,
+    passed: bool,
+    failure_reason: Option<str>,
+    snapshot_diff_json: Option<str>,
+) -> yaweb.db.schema.drift_checks.DriftCheckRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { yaweb.utils.error.YawebError } {
+    yaweb.db.client.sync_clock(mut handle)
+    let id = yaweb.utils.crypto.random_uuid()
+    let pass_int: i64 = if passed { 1i64 } else { 0i64 }
+    let reason_val = match failure_reason {
+        .Some(r) => bsqlite.OwnedVal.text(r),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let diff_val = match snapshot_diff_json {
+        .Some(d) => bsqlite.OwnedVal.text(d),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(manifest_id),
+        bsqlite.OwnedVal.Int(pass_int),
+        reason_val,
+        diff_val,
+    ]
+    let _ = handle.db.exec_params(
+        "INSERT INTO drift_checks (id, manifest_id, passed, failure_reason, snapshot_diff) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to insert drift check") }
+
+    let q_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    let rows = handle.db.query_params(
+        "SELECT id, manifest_id, passed, failure_reason, snapshot_diff, checked_at FROM drift_checks WHERE id = ?",
+        q_params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to reload drift check") }
+
+    yaweb.db.schema.drift_checks.DriftCheckRow {
+        id: cell_str(rows, 0u64, 0u64),
+        manifest_id: cell_str(rows, 0u64, 1u64),
+        passed: cell_i64(rows, 0u64, 2u64) != 0i64,
+        failure_reason: cell_opt_str(rows, 0u64, 3u64),
+        snapshot_diff: cell_opt_str(rows, 0u64, 4u64),
+        checked_at: cell_str(rows, 0u64, 5u64),
+    }
+}
+
+pub fn list_recent_drift_checks(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id_filter: str = "",
+    limit: i64 = 20i64,
+) -> Vec<yaweb.db.schema.drift_checks.DriftCheckRow> needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let rows = if !manifest_id_filter.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(manifest_id_filter), bsqlite.OwnedVal.Int(limit)]
+        handle.db.query_params(
+            "SELECT id, manifest_id, passed, failure_reason, snapshot_diff, checked_at FROM drift_checks WHERE manifest_id = ? ORDER BY checked_at DESC, rowid DESC LIMIT ?",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list filtered drift checks") }
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+        handle.db.query_params(
+            "SELECT id, manifest_id, passed, failure_reason, snapshot_diff, checked_at FROM drift_checks ORDER BY checked_at DESC, rowid DESC LIMIT ?",
+            params.view_of(),
+        ) catch { _ => fail yaweb.utils.error.database_error("Failed to list drift checks") }
+    }
+
+    let out: Vec<yaweb.db.schema.drift_checks.DriftCheckRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(yaweb.db.schema.drift_checks.DriftCheckRow {
+            id: cell_str(rows, i, 0u64),
+            manifest_id: cell_str(rows, i, 1u64),
+            passed: cell_i64(rows, i, 2u64) != 0i64,
+            failure_reason: cell_opt_str(rows, i, 3u64),
+            snapshot_diff: cell_opt_str(rows, i, 4u64),
+            checked_at: cell_str(rows, i, 5u64),
+        })
+    }
+    out
+}
+
+pub fn compute_rolling_drift_score(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    manifest_id: str,
+    window_size: i64 = 10i64,
+) -> f64 needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(manifest_id), bsqlite.OwnedVal.Int(window_size)]
+    let rows = handle.db.query_params(
+        "SELECT passed FROM drift_checks WHERE manifest_id = ? ORDER BY checked_at DESC, rowid DESC LIMIT ?",
+        params.view_of(),
+    ) catch { _ => fail yaweb.utils.error.database_error("Failed to compute rolling drift score") }
+    if rows.is_empty() { return 0.0 }
+    let fails: u64 = 0u64
+    for i in 0..rows.len() {
+        if cell_i64(rows, i, 0u64) == 0i64 {
+            fails += 1u64
+        }
+    }
+    let raw = (fails.to_f64() / rows.len().to_f64()) * 100.0
+    (raw * 100.0).to_i64().to_f64() / 100.0
+}
+
+// ---------------- DASHBOARD STATS ----------------
+
+priv fn count_sql(mut handle: yaweb.db.client.DatabaseHandle, sql: str) -> i64 needs { std.sys.Fs } {
+    let rows = handle.db.query(sql) catch { _ => return 0i64 }
+    if rows.is_empty() { return 0i64 }
+    cell_i64(rows, 0u64, 0u64)
+}
+
+pub fn get_dashboard_stats(mut handle: yaweb.db.client.DatabaseHandle) -> DashboardStats needs { std.sys.Fs } {
+    let total_receipts = count_sql(mut handle, "SELECT COUNT(*) FROM execution_receipts")
+    let verified_receipts = count_sql(mut handle, "SELECT COUNT(*) FROM execution_receipts WHERE verified = 1")
+    DashboardStats {
+        total_sites: count_sql(mut handle, "SELECT COUNT(*) FROM sites"),
+        total_routes: count_sql(mut handle, "SELECT COUNT(*) FROM route_templates"),
+        total_manifests: count_sql(mut handle, "SELECT COUNT(*) FROM action_manifests"),
+        published_manifests: count_sql(mut handle, "SELECT COUNT(*) FROM action_manifests WHERE status = 'published'"),
+        draft_manifests: count_sql(mut handle, "SELECT COUNT(*) FROM action_manifests WHERE status = 'draft'"),
+        total_receipts: total_receipts,
+        verified_receipts: verified_receipts,
+        failed_receipts: total_receipts - verified_receipts,
+        total_drift_checks: count_sql(mut handle, "SELECT COUNT(*) FROM drift_checks"),
+        failed_drift_checks: count_sql(mut handle, "SELECT COUNT(*) FROM drift_checks WHERE passed = 0"),
+    }
+}

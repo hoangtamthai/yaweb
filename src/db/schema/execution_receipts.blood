@@ -1,0 +1,39 @@
+namespace yaweb.db.schema.execution_receipts
+
+pub struct ExecutionReceiptRow {
+    pub id: str,
+    pub manifest_id: str,
+    pub manifest_ver: i64,
+    pub idempotency_key: Option<str>,
+    pub actor_id: str,
+    pub input_hash: str,
+    pub execution_mode: str,
+    pub verified: bool,
+    pub verify_details_json: str,
+    pub duration_ms: i64,
+    pub error_message: Option<str>,
+    pub created_at: str,
+}
+
+pub fn receipt_to_json(r: ExecutionReceiptRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: r.id.clone() })
+    o.push("manifestId", std.json.Value.Str { value: r.manifest_id.clone() })
+    o.push("manifestVer", std.json.Value.from_i64(r.manifest_ver))
+    match r.idempotency_key {
+        .Some(k) => o.push("idempotencyKey", std.json.Value.Str { value: k.clone() }),
+        .None => o.push("idempotencyKey", std.json.Value.Null),
+    }
+    o.push("actorId", std.json.Value.Str { value: r.actor_id.clone() })
+    o.push("inputHash", std.json.Value.Str { value: r.input_hash.clone() })
+    o.push("executionMode", std.json.Value.Str { value: r.execution_mode.clone() })
+    o.push("verified", std.json.Value.from_i64(if r.verified { 1i64 } else { 0i64 }))
+    o.push("verifyDetails", std.json.Value.Str { value: r.verify_details_json.clone() })
+    o.push("durationMs", std.json.Value.from_i64(r.duration_ms))
+    match r.error_message {
+        .Some(e) => o.push("errorMessage", std.json.Value.Str { value: e.clone() }),
+        .None => o.push("errorMessage", std.json.Value.Null),
+    }
+    o.push("createdAt", std.json.Value.Str { value: r.created_at.clone() })
+    o.finish()
+}

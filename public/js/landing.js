@@ -22,8 +22,8 @@ function updateSnippet() {
     snippetEl.textContent = JSON.stringify({
       mcpServers: {
         yaweb: {
-          command: "npx",
-          args: ["tsx", "src/mcp.ts"],
+          command: "./bin/yaweb-mcp",
+          args: [],
         },
       },
     });

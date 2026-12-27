@@ -1,0 +1,93 @@
+namespace yaweb.server
+
+priv fn serve_loop(
+    db_mutex: std.sync.Mutex<yaweb.db.client.DatabaseHandle>,
+    listener: std.os.Fd,
+    opts: http.ServeOptions,
+    env: yaweb.utils.env.EnvConfig,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+) -> Option<()> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Client
+} {
+    try {
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 4u64 })?
+        defer http.WorkerPool.release(move pool)
+
+        provide {
+            yaweb.app.YawebApp(db_mutex, env, runner_cfg),
+            yaweb.app.YawebWorker(db_mutex, env, runner_cfg),
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.PipeLane.None,
+            http.WorkerLane.FromPool(pool),
+        } {
+            scope {
+                let worker_task = fork {
+                    let wp = pool.share()
+                    defer http.WorkerPool.release(move wp)
+                    http.WorkerPool.run(wp)
+                }
+                let serve_res: Option<()> = try {
+                    http.serve_exchange_on(listener, opts)?
+                }
+                http.WorkerPool.close(pool)
+                let _ = std.tasks.Task.join_ok(move worker_task)
+                if serve_res is .None { return .None }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(client_cfg),
+    } {
+        let env = yaweb.utils.env.load_env()
+        let runner_cfg = yaweb.service.runner.action_runner.config_from_env(env)
+        let logger = yaweb.utils.logger.new("SERVER", yaweb.utils.logger.parse_level(env.log_level))
+
+        let db_mutex = yaweb.app.open_mutex_database(env.database_path) catch {
+            e => {
+                yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
+                return 1u8
+            }
+        }
+        defer yaweb.app.close_mutex_database(move db_mutex)
+
+        let port = env.port
+        let listener = http.listen_on(http.ANY_ADDR, port) catch {
+            e => {
+                yaweb.utils.logger.error(logger, "Failed to bind 0.0.0.0:$port: $e")
+                return 1u8
+            }
+        }
+        defer std.sys.Fs.close_quiet(move listener)
+
+        yaweb.utils.logger.log(logger, "yaweb (Blood) running on http://0.0.0.0:$port")
+        yaweb.utils.logger.log(logger, "REST API:  http://${env.domain}:$port/api/manifests")
+        yaweb.utils.logger.log(logger, "MCP HTTP:  http://${env.domain}:$port/mcp")
+        yaweb.utils.logger.log(logger, "Dashboard: http://${env.domain}:$port/dashboard?key=${env.debug_key}")
+
+        let opts = http.ServeOptions {
+            addr: http.ANY_ADDR,
+        }
+
+        let res = serve_loop(db_mutex, listener, opts, env, runner_cfg)
+        match res {
+            .Some(_) => 0u8,
+            .None => {
+                yaweb.utils.logger.error(logger, "Server exited with error")
+                1u8
+            },
+        }
+    }
+}

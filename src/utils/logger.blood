@@ -1,0 +1,95 @@
+namespace yaweb.utils.logger
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    None,
+}
+
+pub fn parse_level(raw: str) -> LogLevel {
+    match raw {
+        "TRACE" => .Trace,
+        "DEBUG" => .Debug,
+        "INFO" => .Info,
+        "WARN" => .Warn,
+        "ERROR" => .Error,
+        "NONE" => .None,
+        _ => .Info,
+    }
+}
+
+priv fn priority(level: LogLevel) -> u8 {
+    match level {
+        .Trace => 0u8,
+        .Debug => 1u8,
+        .Info => 2u8,
+        .Warn => 3u8,
+        .Error => 4u8,
+        .None => 5u8,
+    }
+}
+
+priv fn format_tag(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = raw.len()
+    let take = if n > 6u64 { 6u64 } else { n }
+    for i in 0..take {
+        let ch = raw.byte(i)
+        let upper = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+        b.push_byte(upper)
+    }
+    for _ in take..6u64 {
+        b.push_byte(32u8)
+    }
+    b.to_str() catch { _ => "YAWEB " }
+}
+
+pub struct Logger {
+    pub tag: str,
+    pub min_level: LogLevel,
+    pub stderr_only: bool,
+}
+
+pub fn new(name: str, level: LogLevel = .Info, stderr_only: bool = false) -> Logger {
+    Logger {
+        tag: format_tag(name),
+        min_level: level,
+        stderr_only: stderr_only,
+    }
+}
+
+priv fn emit(l: Logger, level: LogLevel, prefix: str, msg: str) needs { std.sys.Stdio } {
+    if priority(level) < priority(l.min_level) {
+        return
+    }
+    let line = "[${l.tag}]$prefix $msg\n"
+    if l.stderr_only || priority(level) >= 3u8 {
+        std.sys.Stdio.eprintln("[${l.tag}]$prefix $msg")
+    } else {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { _ => () }
+    }
+}
+
+pub fn trace(l: Logger, msg: str) needs { std.sys.Stdio } {
+    emit(l, .Trace, "[T]", msg)
+}
+
+pub fn debug(l: Logger, msg: str) needs { std.sys.Stdio } {
+    emit(l, .Debug, "[D]", msg)
+}
+
+pub fn log(l: Logger, msg: str) needs { std.sys.Stdio } {
+    emit(l, .Info, "", msg)
+}
+
+pub fn warn(l: Logger, msg: str) needs { std.sys.Stdio } {
+    emit(l, .Warn, "[W]", msg)
+}
+
+pub fn error(l: Logger, msg: str) needs { std.sys.Stdio } {
+    emit(l, .Error, "[E]", msg)
+}

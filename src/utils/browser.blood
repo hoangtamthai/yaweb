@@ -1,0 +1,126 @@
+namespace yaweb.utils.browser
+
+pub struct BrowserEvalOutput {
+    pub url: str,
+    pub status: u64,
+    pub title: str,
+    pub data: std.json.Value,
+    pub raw_json: str,
+}
+
+pub fn resolve_blood_browser_bin(override_path: str = "") -> str needs { std.sys.Env, std.sys.Fs } {
+    if !override_path.is_empty() {
+        let ok = std.sys.Fs.exists(override_path) catch { _ => false }
+        if ok { return override_path.clone() }
+    }
+    if std.sys.Env.var("BLOOD_BROWSER_BIN") is .Some(p) {
+        if !p.is_empty() {
+            let ok = std.sys.Fs.exists(p) catch { _ => false }
+            if ok { return p }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let c1 = std.path.join(home, ".local/bin/blood-browser")
+        if (std.sys.Fs.exists(c1) catch { _ => false }) { return c1 }
+        let c2 = std.path.join(home, ".blood-browser/bin/blood-browser")
+        if (std.sys.Fs.exists(c2) catch { _ => false }) { return c2 }
+    }
+    if (std.sys.Fs.exists("/usr/local/bin/blood-browser") catch { _ => false }) {
+        return "/usr/local/bin/blood-browser"
+    }
+    "blood-browser"
+}
+
+priv fn pick_bin_no_env(browser_bin: str) -> str needs { std.sys.Fs } {
+    if !browser_bin.is_empty() {
+        return browser_bin.clone()
+    }
+    if (std.sys.Fs.exists("/home/ubuntu/.local/bin/blood-browser") catch { _ => false }) {
+        return "/home/ubuntu/.local/bin/blood-browser"
+    }
+    if (std.sys.Fs.exists("/usr/local/bin/blood-browser") catch { _ => false }) {
+        return "/usr/local/bin/blood-browser"
+    }
+    "blood-browser"
+}
+
+pub fn eval_page(
+    url: str,
+    script: str,
+    actions_json: str = "",
+    timeout_ms: u64 = 15000u64,
+    browser_override: str = "",
+) -> BrowserEvalOutput needs { std.sys.Fs, std.sys.Process } fails { yaweb.utils.error.YawebError } {
+    let bin = pick_bin_no_env(browser_override)
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "eval")
+    std.sys.arg(mut cmd, url)
+    std.sys.arg(mut cmd, "--script")
+    std.sys.arg(mut cmd, script)
+    if !actions_json.is_empty() {
+        std.sys.arg(mut cmd, "--actions")
+        std.sys.arg(mut cmd, actions_json)
+    }
+    std.sys.arg(mut cmd, "--timeout-ms")
+    let t_str = ""
+    std.text.push_u64(mut t_str, timeout_ms)
+    std.sys.arg(mut cmd, t_str)
+    std.sys.arg(mut cmd, "--json")
+    std.sys.timeout(mut cmd, (timeout_ms + 5000u64) * 1_000_000u64)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => fail yaweb.utils.error.execution_error("Failed to launch blood-browser binary ($bin)")
+    }
+    let stdout = out.stdout.trim()
+    if stdout.is_empty() {
+        fail yaweb.utils.error.execution_error("blood-browser returned empty output: ${out.stderr}")
+    }
+    let parsed = std.json.Value.parse(stdout) catch {
+        _ => fail yaweb.utils.error.execution_error("blood-browser returned invalid JSON: $stdout")
+    }
+    let final_url = if parsed.get_view("url") is .Some(u) { u.as_str() ?? url.clone() } else { url.clone() }
+    let status = if parsed.get_view("status") is .Some(s) { s.as_u64() ?? 200u64 } else { 200u64 }
+    let title = if parsed.get_view("title") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let data = parsed.get("data") catch { _ => std.json.Value.Null }
+
+    BrowserEvalOutput {
+        url: final_url,
+        status: status,
+        title: title,
+        data: data,
+        raw_json: stdout,
+    }
+}
+
+pub fn run_page_script(
+    script_body: str,
+    timeout_ms: u64 = 15000u64,
+    browser_override: str = "",
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { yaweb.utils.error.YawebError } {
+    let uid = yaweb.utils.crypto.random_uuid()
+    let script_path = "/tmp/yaweb-bb-$uid.js"
+    std.sys.write_text(script_path, script_body) catch {
+        _ => fail yaweb.utils.error.execution_error("Failed to write blood-browser script")
+    }
+
+    let bin = pick_bin_no_env(browser_override)
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, script_path)
+    std.sys.timeout(mut cmd, (timeout_ms + 5000u64) * 1_000_000u64)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => {
+            let _ = std.sys.Fs.remove(script_path) catch { _ => () }
+            fail yaweb.utils.error.execution_error("Failed to execute blood-browser run")
+        }
+    }
+    let _ = std.sys.Fs.remove(script_path) catch { _ => () }
+    if out.timed_out {
+        fail yaweb.utils.error.execution_error("blood-browser run timed out")
+    }
+    if out.stdout.trim().is_empty() && !out.stderr.trim().is_empty() {
+        fail yaweb.utils.error.execution_error("blood-browser run error: ${out.stderr.trim()}")
+    }
+    out.stdout.trim()
+}

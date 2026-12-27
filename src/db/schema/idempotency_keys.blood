@@ -1,0 +1,11 @@
+namespace yaweb.db.schema.idempotency_keys
+
+pub struct IdempotencyKeyRow {
+    pub key: str,
+    pub manifest_id: str,
+    pub request_hash: str,
+    pub status: str,
+    pub response_json: Option<str>,
+    pub created_at: str,
+    pub expires_at: str,
+}

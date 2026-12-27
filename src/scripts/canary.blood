@@ -1,0 +1,38 @@
+namespace yaweb.scripts.canary
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
+        let env = yaweb.utils.env.load_env()
+        let runner_cfg = yaweb.service.runner.action_runner.config_from_env(env)
+        let logger = yaweb.utils.logger.new("CANARY")
+        let handle = yaweb.db.client.open_database(env.database_path) catch {
+            e => {
+                yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
+                return 1u8
+            }
+        }
+        defer yaweb.db.client.close_database(move handle)
+
+        let summary = yaweb.service.canary.canary.run_canary_checks(
+            mut handle,
+            runner_cfg,
+            false,
+            env.canary_window_size.to_i64(),
+            env.drift_degraded_threshold,
+            true,
+        ) catch {
+            e => {
+                yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
+                return 1u8
+            }
+        }
+        let out = yaweb.service.canary.canary.canary_summary_to_json(summary).encode()
+        let line = "$out\n"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch { _ => () }
+        if summary.failed > 0u64 { 1u8 } else { 0u8 }
+    }
+}

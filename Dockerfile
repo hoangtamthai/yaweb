@@ -1,32 +1,45 @@
-FROM node:24-slim AS builder
+FROM ubuntu:24.04 AS builder
 WORKDIR /app
 
-RUN npm install -g pnpm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl clang git \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY package.json pnpm-workspace.yaml ./
-RUN pnpm install
+# Install Blood toolchain and blood-browser
+RUN curl -fsSL https://blood-lang.org/install.sh | sh
+RUN curl -fsSL https://bloodbrowser.context.dev/install.sh | sh
+ENV PATH="/root/.blood/bin:/root/.local/bin:${PATH}"
 
-COPY . .
-RUN pnpm run build
-RUN pnpm prune --prod
+COPY package.blood package.lock ./
+COPY db ./db
+COPY public ./public
+COPY src ./src
 
-FROM node:24-slim AS production
+RUN mkdir -p bin \
+    && blood check --all-errors \
+    && blood build --release yaweb.server.main -o bin/yaweb-server \
+    && blood build --release yaweb.cli.main -o bin/yaweb-cli \
+    && blood build --release yaweb.mcp.main -o bin/yaweb-mcp
+
+FROM ubuntu:24.04 AS production
 WORKDIR /app
 
-COPY --from=builder /app/dist ./dist
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/bin ./bin
+COPY --from=builder /root/.local/bin/blood-browser /usr/local/bin/blood-browser
 COPY --from=builder /app/db ./db
-COPY --from=builder /app/CHANGELOG.md ./CHANGELOG.md
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/public ./public
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=2 \
-    CMD node -e "fetch('http://127.0.0.1:55914/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=2 \
+    CMD curl -fsS http://127.0.0.1:55915/health || exit 1
 
-EXPOSE 55914
-ENV NODE_ENV=production
-ENV PORT=55914
+EXPOSE 55915
+ENV PORT=55915
+ENV DATABASE_PATH=/app/data/openagentweb.db
+ENV YAWEB_BROWSER_BIN=/usr/local/bin/blood-browser
 
-LABEL description="Yet Another Web (OpenAgentWeb) — SQLite action index for the web"
+LABEL description="Yet Another Web (OpenAgentWeb) — Native Blood SQLite action index for the web"
 
-CMD ["node", "dist/server.js"]
+CMD ["./bin/yaweb-server"]

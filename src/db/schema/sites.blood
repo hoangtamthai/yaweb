@@ -1,0 +1,23 @@
+namespace yaweb.db.schema.sites
+
+pub struct SiteRow {
+    pub id: str,
+    pub domain: str,
+    pub display_name: str,
+    pub auth_type: str,
+    pub status: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub fn site_to_json(s: SiteRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: s.id.clone() })
+    o.push("domain", std.json.Value.Str { value: s.domain.clone() })
+    o.push("displayName", std.json.Value.Str { value: s.display_name.clone() })
+    o.push("authType", std.json.Value.Str { value: s.auth_type.clone() })
+    o.push("status", std.json.Value.Str { value: s.status.clone() })
+    o.push("createdAt", std.json.Value.Str { value: s.created_at.clone() })
+    o.push("updatedAt", std.json.Value.Str { value: s.updated_at.clone() })
+    o.finish()
+}

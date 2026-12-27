@@ -1,0 +1,21 @@
+namespace yaweb.db.schema.route_templates
+
+pub struct RouteTemplateRow {
+    pub id: str,
+    pub site_id: str,
+    pub pattern: str,
+    pub sample_url: str,
+    pub requires_auth: bool,
+    pub last_crawled_at: str,
+}
+
+pub fn route_template_to_json(r: RouteTemplateRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: r.id.clone() })
+    o.push("siteId", std.json.Value.Str { value: r.site_id.clone() })
+    o.push("pattern", std.json.Value.Str { value: r.pattern.clone() })
+    o.push("sampleUrl", std.json.Value.Str { value: r.sample_url.clone() })
+    o.push("requiresAuth", std.json.Value.Bool { value: r.requires_auth })
+    o.push("lastCrawledAt", std.json.Value.Str { value: r.last_crawled_at.clone() })
+    o.finish()
+}

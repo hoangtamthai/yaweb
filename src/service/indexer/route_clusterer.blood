@@ -1,0 +1,251 @@
+namespace yaweb.service.indexer.route_clusterer
+
+pub struct ParameterizedPath {
+    pub pattern: str,
+    pub param_names: Vec<str>,
+    pub params: Map<str, str>,
+}
+
+pub struct RouteCluster {
+    pub pattern: str,
+    pub sample_url: str,
+    pub param_names: Vec<str>,
+    pub hit_count: u64,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+    }
+    b.to_str() catch { _ => s.clone() }
+}
+
+pub fn extract_url_parts(raw_url: str) -> (str, str, str, str) {
+    // Returns (origin, host_without_port, pathname, query_string)
+    let rest = if raw_url.starts_with("https://") {
+        raw_url[8u64..raw_url.len()].clone()
+    } else if raw_url.starts_with("http://") {
+        raw_url[7u64..raw_url.len()].clone()
+    } else {
+        return ("", "", "/", "")
+    }
+    let scheme = if raw_url.starts_with("https://") { "https://" } else { "http://" }
+
+    let slash_idx = rest.find("/") catch { _ => rest.len() }
+    let q_idx = rest.find("?") catch { _ => rest.len() }
+    let auth_end = if slash_idx < q_idx { slash_idx } else { q_idx }
+    let authority = rest[0u64..auth_end].clone()
+    let origin = "$scheme$authority"
+
+    let colon = authority.find(":") catch { _ => authority.len() }
+    let hostname = ascii_lower(authority[0u64..colon].clone())
+
+    let path_and_q = if auth_end < rest.len() { rest[auth_end..rest.len()].clone() } else { "/" }
+    let pq_q = path_and_q.find("?") catch { _ => path_and_q.len() }
+    let pathname = if pq_q == 0u64 { "/" } else { path_and_q[0u64..pq_q].clone() }
+    let query = if pq_q + 1u64 < path_and_q.len() {
+        let raw_q = path_and_q[(pq_q + 1u64)..path_and_q.len()].clone()
+        let hash_i = raw_q.find("#") catch { _ => raw_q.len() }
+        raw_q[0u64..hash_i].clone()
+    } else {
+        ""
+    }
+    (origin, hostname, pathname, query)
+}
+
+pub fn is_static_asset_url(raw_url: str) -> bool {
+    let (_, _, pathname, _) = extract_url_parts(raw_url)
+    let low = ascii_lower(pathname)
+    low.ends_with(".js")
+        || low.ends_with(".mjs")
+        || low.ends_with(".cjs")
+        || low.ends_with(".css")
+        || low.ends_with(".map")
+        || low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".gif")
+        || low.ends_with(".webp")
+        || low.ends_with(".svg")
+        || low.ends_with(".ico")
+        || low.ends_with(".woff")
+        || low.ends_with(".woff2")
+        || low.ends_with(".ttf")
+        || low.ends_with(".mp4")
+        || low.ends_with(".webm")
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_uuid_like(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else {
+            if !is_hex_byte(b) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_long_hex(s: str) -> bool {
+    if s.len() < 16u64 { return false }
+    for i in 0..s.len() {
+        if !is_hex_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_mixed_token(s: str) -> bool {
+    if s.len() < 8u64 { return false }
+    let has_digit = false
+    let has_alpha = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_digit_byte(b) { has_digit = true }
+        else if is_alpha_byte(b) { has_alpha = true }
+        else if b != 45u8 && b != 95u8 { return false }
+    }
+    has_digit && has_alpha
+}
+
+priv fn is_dynamic_segment(seg: str) -> bool {
+    is_all_digits(seg) || is_uuid_like(seg) || is_long_hex(seg) || is_mixed_token(seg)
+}
+
+priv fn singularize(word: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..word.len() {
+        let ch = word.byte(i)
+        if ch >= 65u8 && ch <= 90u8 { b.push_byte(ch + 32u8) }
+        else if (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) { b.push_byte(ch) }
+    }
+    let clean = b.to_str() catch { _ => "item" }
+    if clean.ends_with("ies") && clean.len() > 4u64 {
+        let stem = clean[0u64..(clean.len() - 3u64)].clone()
+        return "${stem}y"
+    }
+    if clean.ends_with("s") && clean.len() > 2u64 && !clean.ends_with("ss") {
+        return clean[0u64..(clean.len() - 1u64)].clone()
+    }
+    if clean.is_empty() { "item" } else { clean }
+}
+
+pub fn parameterize_path(pathname: str) -> ParameterizedPath {
+    let raw_parts = pathname.split("/")
+    let segs: Vec<str> = Vec.new()
+    for i in 0..raw_parts.len() {
+        if !raw_parts[i].is_empty() {
+            segs.push(raw_parts[i].clone())
+        }
+    }
+    if segs.is_empty() {
+        return ParameterizedPath { pattern: "/", param_names: Vec.new(), params: Map.new() }
+    }
+
+    let dyn_count: u64 = 0u64
+    let is_dyn: Vec<bool> = Vec.with_capacity(segs.len())
+    for i in 0..segs.len() {
+        let d = is_dynamic_segment(segs[i])
+        if d { dyn_count += 1u64 }
+        is_dyn.push(d)
+    }
+
+    let used: Set<str> = Set.new()
+    let param_names: Vec<str> = Vec.new()
+    let params: Map<str, str> = Map.new()
+    let out_segs: Vec<str> = Vec.with_capacity(segs.len())
+
+    for i in 0..segs.len() {
+        if !is_dyn[i] {
+            out_segs.push(segs[i].clone())
+            continue
+        }
+        let base_name = if dyn_count > 1u64 {
+            if i > 0u64 && !is_dyn[i - 1u64] {
+                let s = singularize(segs[i - 1u64])
+                "${s}_id"
+            } else {
+                let idx_s = ""
+                std.text.push_u64(mut idx_s, i)
+                "id_$idx_s"
+            }
+        } else {
+            "id"
+        }
+
+        let unique = base_name.clone()
+        let suffix: u64 = 2u64
+        while used.contains(unique) {
+            let suf_s = ""
+            std.text.push_u64(mut suf_s, suffix)
+            unique = "${base_name}_$suf_s"
+            suffix += 1u64
+        }
+        let _ = used.insert(unique.clone())
+        param_names.push(unique.clone())
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, segs[i])
+        params.insert(unique.clone(), move decoded)
+        out_segs.push("{$unique}")
+    }
+
+    let joined = std.text.join(out_segs, "/")
+    ParameterizedPath {
+        pattern: "/$joined",
+        param_names: move param_names,
+        params: move params,
+    }
+}
+
+pub fn cluster_urls_to_route_templates(urls: Vec<str>, target_domain: str = "") -> Vec<RouteCluster> {
+    let norm_target = ascii_lower(target_domain.trim())
+    let by_pattern: Map<str, u64> = Map.new()
+    let clusters: Vec<RouteCluster> = Vec.new()
+
+    for i in 0..urls.len() {
+        let u = urls[i]
+        if !u.starts_with("http://") && !u.starts_with("https://") { continue }
+        if is_static_asset_url(u) { continue }
+        let (_, hostname, pathname, _) = extract_url_parts(u)
+        if !norm_target.is_empty() && hostname != norm_target { continue }
+
+        let p = parameterize_path(pathname)
+        if by_pattern.lookup(p.pattern) is .Some(idx) {
+            clusters[idx].hit_count += 1u64
+        } else {
+            let idx = clusters.len()
+            by_pattern.insert(p.pattern.clone(), idx)
+            clusters.push(RouteCluster {
+                pattern: move p.pattern,
+                sample_url: u.clone(),
+                param_names: move p.param_names,
+                hit_count: 1u64,
+            })
+        }
+    }
+
+    clusters
+}

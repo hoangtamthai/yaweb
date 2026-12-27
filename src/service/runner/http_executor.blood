@@ -1,0 +1,188 @@
+namespace yaweb.service.runner.http_executor
+
+pub struct AuthCredentials {
+    pub api_key: str = "",
+    pub api_key_header: str = "X-API-Key",
+    pub bearer_token: str = "",
+    pub encrypted_cookie: str = "",
+    pub cookie: str = "",
+}
+
+pub struct HttpExecutionResult {
+    pub ok: bool,
+    pub status: Option<u64>,
+    pub final_url: str,
+    pub json: std.json.Value,
+    pub has_json: bool,
+    pub text: str,
+    pub error: Option<str>,
+}
+
+priv fn parse_method(m: str) -> http.Method {
+    match m {
+        "GET" => .Get,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        "HEAD" => .Head,
+        _ => .Get,
+    }
+}
+
+pub fn execute_http_plan(
+    plan: std.json.Value,
+    input: std.json.Value,
+    auth_type: str = "none",
+    creds: Option<AuthCredentials> = .None,
+    vault_key: str = "",
+    default_timeout_ms: u64 = 15000u64,
+) -> HttpExecutionResult needs { http.Client } {
+    let raw_url = if plan.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+    let rendered_url = yaweb.service.runner.template.interpolate_url(raw_url, input) catch {
+        e => return HttpExecutionResult {
+            ok: false, status: .None, final_url: raw_url, json: std.json.Value.Null, has_json: false, text: "", error: .Some(e.message),
+        }
+    }
+
+    // Append query params
+    if plan.get_view("query") is .Some(_) {
+        let q_val = plan.get("query") catch { _ => std.json.Value.Null }
+        match q_val {
+            .Object { keys, values } => {
+                let sep = if rendered_url.contains("?") { "&" } else { "?" }
+                for i in 0..keys.len() {
+                    let raw_v = match values[i].clone() {
+                        .Str { value } => yaweb.service.runner.template.interpolate_string(value, input, false) catch { _ => "" },
+                        .Number { value } => value.text,
+                        .Bool { value } => if value { "true" } else { "false" },
+                        _ => "",
+                    }
+                    rendered_url.push(sep)
+                    sep = "&"
+                    std.enc.push_percent(mut rendered_url, keys[i], .Query)
+                    rendered_url.push("=")
+                    std.enc.push_percent(mut rendered_url, raw_v, .Query)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let method_str = if plan.get_view("method") is .Some(m) { m.as_str() ?? "GET" } else { "GET" }
+    let method = parse_method(method_str)
+    let req = http.ClientRequest.new(method, rendered_url)
+    let _ = req.headers.set("User-Agent", yaweb.utils.constant.DEFAULT_USER_AGENT) catch { _ => () }
+
+    // Custom headers
+    if plan.get_view("headers") is .Some(_) {
+        let h_val = plan.get("headers") catch { _ => std.json.Value.Null }
+        match h_val {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_str() is .Some(hv) {
+                        let rendered_h = yaweb.service.runner.template.interpolate_string(hv, input, false) catch { _ => hv }
+                        let _ = req.headers.set(keys[i], rendered_h) catch { _ => () }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // Auth injection
+    if creds is .Some(c) {
+        if auth_type == "api_key" && !c.api_key.is_empty() {
+            let hdr_name = if c.api_key_header.is_empty() { "X-API-Key" } else { c.api_key_header }
+            let _ = req.headers.set(hdr_name, c.api_key) catch { _ => () }
+        } else if auth_type == "oauth" && !c.bearer_token.is_empty() {
+            let _ = req.headers.set("Authorization", "Bearer ${c.bearer_token}") catch { _ => () }
+        } else if auth_type == "cookie_vault" {
+            let cookie_val = if !c.encrypted_cookie.is_empty() {
+                yaweb.utils.crypto.decrypt_vault_secret(c.encrypted_cookie, vault_key) catch { _ => "" }
+            } else {
+                c.cookie
+            }
+            if !cookie_val.is_empty() {
+                let _ = req.headers.set("Cookie", cookie_val) catch { _ => () }
+            }
+        }
+    }
+
+    // Request body
+    if plan.get_view("body") is .Some(_) && method != .Get && method != .Head {
+        let raw_body = plan.get("body") catch { _ => std.json.Value.Null }
+        let rendered_body = yaweb.service.runner.template.interpolate_json_value(raw_body, input) catch {
+            e => return HttpExecutionResult {
+                ok: false, status: .None, final_url: rendered_url, json: std.json.Value.Null, has_json: false, text: "", error: .Some(e.message),
+            }
+        }
+        let ct = if plan.get_view("contentType") is .Some(c) { c.as_str() ?? "json" } else { "json" }
+        if ct == "json" {
+            req = req.with_json_body(rendered_body.encode())
+        } else if ct == "form" {
+            let form_s = ""
+            match rendered_body {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        if i > 0u64 { form_s.push("&") }
+                        std.enc.push_percent(mut form_s, keys[i], .Form)
+                        form_s.push("=")
+                        let v_str = values[i].as_str() ?? values[i].encode()
+                        std.enc.push_percent(mut form_s, v_str, .Form)
+                    }
+                },
+                _ => (),
+            }
+            let _ = req.headers.set("Content-Type", "application/x-www-form-urlencoded") catch { _ => () }
+            req = req.with_text_body(form_s)
+        } else {
+            req = req.with_text_body(rendered_body.as_str() ?? rendered_body.encode())
+        }
+    }
+
+    let timeout_ms = if plan.get_view("timeoutMs") is .Some(t) { t.as_u64() ?? default_timeout_ms } else { default_timeout_ms }
+    req = req.with_timeout(http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    })
+
+    let resp = http.Client.execute(req) catch {
+        err => return HttpExecutionResult {
+            ok: false,
+            status: .None,
+            final_url: rendered_url,
+            json: std.json.Value.Null,
+            has_json: false,
+            text: "",
+            error: .Some(err.describe()),
+        }
+    }
+
+    let status_u64 = resp.status.to_u64()
+    let final_url = if resp.url.is_empty() { rendered_url } else { resp.url.clone() }
+    let text = resp.text() catch { _ => "" }
+
+    let has_json = false
+    let parsed_json = std.json.Value.Null
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let ok_json = std.json.Value.parse(trimmed) catch { _ => std.json.Value.Null }
+        if !ok_json.is_null() {
+            parsed_json = ok_json
+            has_json = true
+        }
+    }
+
+    HttpExecutionResult {
+        ok: resp.is_ok(),
+        status: .Some(status_u64),
+        final_url: final_url,
+        json: parsed_json,
+        has_json: has_json,
+        text: text,
+        error: .None,
+    }
+}

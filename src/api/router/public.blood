@@ -1,0 +1,53 @@
+namespace yaweb.api.router.public
+
+priv fn md_to_html(md: str) -> str {
+    let out = ""
+    let lines = md.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("### ") {
+            out.push("<h4>")
+            out.push(line[4u64..line.len()].clone())
+            out.push("</h4>\n")
+        } else if line.starts_with("## ") {
+            out.push("<h3>")
+            out.push(line[3u64..line.len()].clone())
+            out.push("</h3>\n")
+        } else if line.starts_with("# ") {
+            out.push("<h2>")
+            out.push(line[2u64..line.len()].clone())
+            out.push("</h2>\n")
+        } else if line.starts_with("- ") || line.starts_with("* ") {
+            out.push("<li>")
+            out.push(line[2u64..line.len()].clone())
+            out.push("</li>\n")
+        } else if !line.trim().is_empty() {
+            out.push("<p>")
+            out.push(line.clone())
+            out.push("</p>\n")
+        }
+    }
+    out
+}
+
+pub fn render_landing_page(env: yaweb.utils.env.EnvConfig) -> http.Response needs { std.sys.Fs } {
+    let tpl = std.sys.Fs.read_text("./public/landing.html") catch {
+        _ => return http.Response.text(404u16, "landing.html not found")
+    }
+    let changelog = std.sys.Fs.read_text("./CHANGELOG.md") catch { _ => "" }
+    let port_s = ""
+    std.text.push_u64(mut port_s, env.port.to_u64())
+
+    let html = tpl
+        .replace("{{VERSION}}", yaweb.utils.constant.VERSION)
+        .replace("{{DISPLAY_NAME}}", env.display_name)
+        .replace("{{PORT}}", port_s)
+        .replace("{{CHANGELOG}}", md_to_html(changelog))
+
+    http.Response.text(200u16, html).with_content_type("text/html; charset=utf-8")
+}
+
+pub fn serve_static_asset(req: http.Request, raw_path: str) -> http.Response needs { std.sys.Fs } {
+    let root = std.path.OsPath.from_str("./public")
+    http.serve_file(root, raw_path, req)
+}

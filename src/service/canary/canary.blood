@@ -1,0 +1,265 @@
+namespace yaweb.service.canary.canary
+
+pub struct CanaryCheckReport {
+    pub manifest_id: str,
+    pub domain: str,
+    pub action_name: str,
+    pub version: i64,
+    pub passed: bool,
+    pub drift_score: f64,
+    pub duration_ms: i64,
+    pub failure_reason: Option<str>,
+    pub drift_check_id: str,
+}
+
+pub struct CanarySummary {
+    pub checked_at: str,
+    pub used_temp_copy: bool,
+    pub total_checked: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub reports: Vec<CanaryCheckReport>,
+}
+
+pub fn canary_summary_to_json(s: CanarySummary) -> std.json.Value {
+    let rep_vals: Vec<std.json.Value> = Vec.with_capacity(s.reports.len())
+    for i in 0..s.reports.len() {
+        let r = s.reports[i]
+        let ro = std.json.object()
+        ro.push("manifestId", std.json.Value.Str { value: r.manifest_id.clone() })
+        ro.push("domain", std.json.Value.Str { value: r.domain.clone() })
+        ro.push("actionName", std.json.Value.Str { value: r.action_name.clone() })
+        ro.push("version", std.json.Value.from_i64(r.version))
+        ro.push("passed", std.json.Value.Bool { value: r.passed })
+        ro.push("driftScore", std.json.Value.from_f64(r.drift_score))
+        ro.push("durationMs", std.json.Value.from_i64(r.duration_ms))
+        match r.failure_reason {
+            .Some(f) => ro.push("failureReason", std.json.Value.Str { value: f.clone() }),
+            .None => ro.push("failureReason", std.json.Value.Null),
+        }
+        ro.push("driftCheckId", std.json.Value.Str { value: r.drift_check_id.clone() })
+        rep_vals.push(ro.finish())
+    }
+    let o = std.json.object()
+    o.push("checkedAt", std.json.Value.Str { value: s.checked_at.clone() })
+    o.push("usedTempCopy", std.json.Value.Bool { value: s.used_temp_copy })
+    o.push("totalChecked", std.json.Value.from_u64(s.total_checked))
+    o.push("passed", std.json.Value.from_u64(s.passed))
+    o.push("failed", std.json.Value.from_u64(s.failed))
+    o.push("reports", std.json.Value.List { items: rep_vals.items })
+    o.finish()
+}
+
+pub fn run_canary_checks(
+    mut target_handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    include_drafts: bool = false,
+    window_size: i64 = 10i64,
+    degraded_threshold: f64 = 50.0,
+    use_temp_copy: bool = true,
+) -> CanarySummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+    let logger = yaweb.utils.logger.new("CANARY")
+
+    let targets = yaweb.db.queries.list_read_only_manifests_with_site(mut target_handle, include_drafts)?
+    let can_copy = use_temp_copy
+        && !target_handle.is_memory
+        && (std.sys.Fs.exists(target_handle.path) catch { _ => false })
+
+    // If copying DB, checkpoint WAL and snapshot into a temp file so canary executions never pollute primary receipts
+    let temp_db_path = ""
+    if can_copy {
+        let _ = try { let _ = target_handle.db.exec("PRAGMA wal_checkpoint(PASSIVE);")? }
+        let uid = yaweb.utils.crypto.random_uuid()
+        temp_db_path = "/tmp/yaweb-canary-$uid.db"
+        let raw_db = std.sys.Fs.read(target_handle.path) catch {
+            _ => fail yaweb.utils.error.database_error("Failed to read DB file for canary snapshot")
+        }
+        std.sys.Fs.write(temp_db_path, raw_db) catch {
+            _ => fail yaweb.utils.error.database_error("Failed to write canary temp DB copy")
+        }
+    }
+
+    let reports: Vec<CanaryCheckReport> = Vec.new()
+    let site_max_drift: Map<str, f64> = Map.new()
+
+    if can_copy {
+        let exec_handle = yaweb.db.client.open_database(temp_db_path)?
+        defer {
+            yaweb.db.client.close_database(move exec_handle)
+            let _ = std.sys.Fs.remove(temp_db_path) catch { _ => () }
+            let _ = std.sys.Fs.remove("$temp_db_path-wal") catch { _ => () }
+            let _ = std.sys.Fs.remove("$temp_db_path-shm") catch { _ => () }
+        }
+        for i in 0..targets.len() {
+            let m = targets[i].manifest
+            let s = targets[i].site
+            let rep = run_single_target(
+                mut exec_handle,
+                mut target_handle,
+                runner_cfg,
+                m,
+                s,
+                include_drafts,
+                window_size,
+                logger,
+            )?
+            let prev = site_max_drift.lookup(s.id) ?? 0.0
+            if rep.drift_score >= prev {
+                site_max_drift.insert(s.id.clone(), rep.drift_score)
+            }
+            reports.push(move rep)
+        }
+    } else {
+        for i in 0..targets.len() {
+            let m = targets[i].manifest
+            let s = targets[i].site
+            let rep = run_single_target_inplace(
+                mut target_handle,
+                runner_cfg,
+                m,
+                s,
+                include_drafts,
+                window_size,
+                logger,
+            )?
+            let prev = site_max_drift.lookup(s.id) ?? 0.0
+            if rep.drift_score >= prev {
+                site_max_drift.insert(s.id.clone(), rep.drift_score)
+            }
+            reports.push(move rep)
+        }
+    }
+
+    // Update site statuses
+    let keys = site_max_drift.keys_view()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        let max_d = site_max_drift.lookup(sid) ?? 0.0
+        let new_status = if max_d >= degraded_threshold { "degraded" } else { "active" }
+        yaweb.db.queries.update_site_status(mut target_handle, sid, new_status)?
+    }
+
+    let passed_count: u64 = 0u64
+    for i in 0..reports.len() {
+        if reports[i].passed { passed_count += 1u64 }
+    }
+
+    CanarySummary {
+        checked_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        used_temp_copy: can_copy,
+        total_checked: reports.len(),
+        passed: passed_count,
+        failed: reports.len() - passed_count,
+        reports: move reports,
+    }
+}
+
+priv fn finalize_canary_record(
+    mut target_handle: yaweb.db.client.DatabaseHandle,
+    manifest: yaweb.lib.manifest_schema.ActionManifest,
+    site: yaweb.db.schema.sites.SiteRow,
+    passed: bool,
+    duration_ms: i64,
+    failure_reason: Option<str>,
+    snapshot_diff_json: str,
+    window_size: i64,
+    logger: yaweb.utils.logger.Logger,
+) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { yaweb.utils.error.YawebError } {
+    let check_row = yaweb.db.queries.insert_drift_check(
+        mut target_handle,
+        manifest.id,
+        passed,
+        failure_reason.clone(),
+        .Some(snapshot_diff_json.clone()),
+    )?
+    let drift_score = yaweb.db.queries.compute_rolling_drift_score(mut target_handle, manifest.id, window_size)?
+    yaweb.db.queries.update_manifest_drift_score(mut target_handle, manifest.id, drift_score)?
+
+    let status_lbl = if passed { "PASS" } else { "FAIL" }
+    let extra = match failure_reason {
+        .Some(f) => " | $f",
+        .None => "",
+    }
+    yaweb.utils.logger.log(logger, "Canary ${site.domain}.${manifest.action_name} v${manifest.version}: $status_lbl | drift_score=${drift_score}%$extra")
+
+    CanaryCheckReport {
+        manifest_id: manifest.id.clone(),
+        domain: site.domain.clone(),
+        action_name: manifest.action_name.clone(),
+        version: manifest.version,
+        passed: passed,
+        drift_score: drift_score,
+        duration_ms: duration_ms,
+        failure_reason: failure_reason.clone(),
+        drift_check_id: check_row.id,
+    }
+}
+
+priv fn run_single_target(
+    mut exec_handle: yaweb.db.client.DatabaseHandle,
+    mut target_handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    manifest: yaweb.lib.manifest_schema.ActionManifest,
+    site: yaweb.db.schema.sites.SiteRow,
+    include_drafts: bool,
+    window_size: i64,
+    logger: yaweb.utils.logger.Logger,
+) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+    let default_input = yaweb.lib.manifest_schema.extract_default_input(manifest.input_schema_json)
+    let req = yaweb.service.runner.action_runner.ExecuteActionRequest {
+        manifest_id: manifest.id.clone(),
+        input: default_input,
+        actor_id: "canary-worker",
+        allow_unpublished: include_drafts,
+    }
+    let exec_out = try { yaweb.service.runner.action_runner.execute_action(mut exec_handle, runner_cfg, req)? }
+    match exec_out {
+        .Ok(res) => {
+            let passed = res.verified && res.error_message is .None
+            let reason: Option<str> = if passed { Option.None } else { Option.Some(res.error_message ?? "Verification rules failed") }
+            let diff_obj = std.json.object()
+            diff_obj.push("executionMode", std.json.Value.Str { value: res.execution_mode })
+            diff_obj.push("verifyDetails", res.verify_details)
+            finalize_canary_record(mut target_handle, manifest, site, passed, res.duration_ms, reason, diff_obj.finish().encode(), window_size, logger)?
+        },
+        .Err(err) => {
+            let diff_obj = std.json.object()
+            diff_obj.push("error", std.json.Value.Str { value: err.message.clone() })
+            finalize_canary_record(mut target_handle, manifest, site, false, 0i64, .Some(err.message), diff_obj.finish().encode(), window_size, logger)?
+        },
+    }
+}
+
+priv fn run_single_target_inplace(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    manifest: yaweb.lib.manifest_schema.ActionManifest,
+    site: yaweb.db.schema.sites.SiteRow,
+    include_drafts: bool,
+    window_size: i64,
+    logger: yaweb.utils.logger.Logger,
+) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+    let default_input = yaweb.lib.manifest_schema.extract_default_input(manifest.input_schema_json)
+    let req = yaweb.service.runner.action_runner.ExecuteActionRequest {
+        manifest_id: manifest.id.clone(),
+        input: default_input,
+        actor_id: "canary-worker",
+        allow_unpublished: include_drafts,
+    }
+    let exec_out = try { yaweb.service.runner.action_runner.execute_action(mut handle, runner_cfg, req)? }
+    match exec_out {
+        .Ok(res) => {
+            let passed = res.verified && res.error_message is .None
+            let reason: Option<str> = if passed { Option.None } else { Option.Some(res.error_message ?? "Verification rules failed") }
+            let diff_obj = std.json.object()
+            diff_obj.push("executionMode", std.json.Value.Str { value: res.execution_mode })
+            diff_obj.push("verifyDetails", res.verify_details)
+            finalize_canary_record(mut handle, manifest, site, passed, res.duration_ms, reason, diff_obj.finish().encode(), window_size, logger)?
+        },
+        .Err(err) => {
+            let diff_obj = std.json.object()
+            diff_obj.push("error", std.json.Value.Str { value: err.message.clone() })
+            finalize_canary_record(mut handle, manifest, site, false, 0i64, .Some(err.message), diff_obj.finish().encode(), window_size, logger)?
+        },
+    }
+}

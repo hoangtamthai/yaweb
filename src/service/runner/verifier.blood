@@ -1,0 +1,191 @@
+namespace yaweb.service.runner.verifier
+
+pub struct DomCheckOutcome {
+    pub selector: str,
+    pub visible: bool,
+    pub text_content: str,
+    pub error: str,
+}
+
+pub struct VerificationSummary {
+    pub verified: bool,
+    pub rules_json: std.json.Value,
+    pub failure_summary: Option<str>,
+}
+
+pub fn verify_rules(
+    verify_rules_json: str,
+    http_status: Option<u64>,
+    json_body: std.json.Value,
+    final_url: str,
+    dom_checks: Map<str, DomCheckOutcome>,
+    has_browser_context: bool,
+) -> VerificationSummary {
+    let rules = std.json.Value.parse(verify_rules_json) catch {
+        _ => return VerificationSummary {
+            verified: false,
+            rules_json: std.json.Value.parse("[]") catch { _ => std.json.Value.Null },
+            failure_summary: .Some("Corrupt verify_rules JSON"),
+        }
+    }
+
+    let outcomes: Vec<std.json.Value> = Vec.new()
+    let failures: Vec<str> = Vec.new()
+
+    for i in 0..rules.len() {
+        let rule = rules.at(i) catch { _ => std.json.Value.Null }
+        let kind = if rule.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+
+        let o = std.json.object()
+        o.push("rule", rule.clone())
+
+        match kind {
+            "http_status" => {
+                let exp = rule.get("expected") catch { _ => std.json.Value.Null }
+                let passed = false
+                if http_status is .Some(actual_code) {
+                    if exp.is_number() {
+                        passed = (exp.as_u64() ?? 0u64) == actual_code
+                    } else if exp.is_array() {
+                        for j in 0..exp.len() {
+                            let item = exp.at(j) catch { _ => std.json.Value.Null }
+                            if (item.as_u64() ?? 0u64) == actual_code {
+                                passed = true
+                                break
+                            }
+                        }
+                    }
+                }
+                o.push("passed", std.json.Value.Bool { value: passed })
+                o.push("expected", exp.clone())
+                match http_status {
+                    .Some(code) => o.push("actual", std.json.Value.from_u64(code)),
+                    .None => o.push("actual", std.json.Value.Null),
+                }
+                if !passed {
+                    let act_s = match http_status {
+                        .Some(c) => {
+                            let tmp = ""
+                            std.text.push_u64(mut tmp, c)
+                            tmp
+                        },
+                        .None => "none",
+                    }
+                    let reason = "Expected HTTP status ${exp.encode()}, got $act_s"
+                    o.push("reason", std.json.Value.Str { value: reason.clone() })
+                    failures.push(move reason)
+                }
+            },
+
+            "json_path_equals" => {
+                let path = if rule.get_view("path") is .Some(p) { p.as_str() ?? "" } else { "" }
+                let exp = rule.get("expected") catch { _ => std.json.Value.Null }
+                let resolved = yaweb.service.runner.template.resolve_json_path(json_body.clone(), path)
+                let passed = match resolved {
+                    .Some(actual) => yaweb.lib.manifest_schema.json_values_equal(actual, exp.clone()),
+                    .None => false,
+                }
+                o.push("passed", std.json.Value.Bool { value: passed })
+                o.push("expected", exp.clone())
+                match resolved {
+                    .Some(actual) => {
+                        o.push("actual", actual.clone())
+                        if !passed {
+                            let reason = "JSON path $path expected ${exp.encode()}, got ${actual.encode()}"
+                            o.push("reason", std.json.Value.Str { value: reason.clone() })
+                            failures.push(move reason)
+                        }
+                    },
+                    .None => {
+                        o.push("actual", std.json.Value.Str { value: "<missing>" })
+                        let reason = "JSON path $path not found in response"
+                        o.push("reason", std.json.Value.Str { value: reason.clone() })
+                        failures.push(move reason)
+                    },
+                }
+            },
+
+            "url_matches" => {
+                let pat = if rule.get_view("pattern") is .Some(p) { p.as_str() ?? "" } else { "" }
+                let matched = match (try { regex.compile_pcre(pat)? }) {
+                    .Ok(pm) => pm.is_match(std.bytes.of_str(final_url).view_of()),
+                    .Err(_) => false,
+                }
+                o.push("passed", std.json.Value.Bool { value: matched })
+                o.push("expected", std.json.Value.Str { value: pat.clone() })
+                o.push("actual", std.json.Value.Str { value: final_url.clone() })
+                if !matched {
+                    let reason = "Final URL '$final_url' did not match /$pat/"
+                    o.push("reason", std.json.Value.Str { value: reason.clone() })
+                    failures.push(move reason)
+                }
+            },
+
+            "dom_selector_visible" => {
+                let sel = if rule.get_view("selector") is .Some(s) { s.as_str() ?? "" } else { "" }
+                let text_contains = if rule.get_view("textContains") is .Some(tc) { tc.as_str() ?? "" } else { "" }
+                let exp_obj = std.json.object()
+                exp_obj.push("selector", std.json.Value.Str { value: sel.clone() })
+                exp_obj.push("visible", std.json.Value.Bool { value: true })
+                if !text_contains.is_empty() {
+                    exp_obj.push("textContains", std.json.Value.Str { value: text_contains.clone() })
+                }
+                o.push("expected", exp_obj.finish())
+
+                if !has_browser_context {
+                    o.push("passed", std.json.Value.Bool { value: false })
+                    o.push("actual", std.json.Value.Null)
+                    let reason = "DOM selector check requires browser execution context (blood-browser)"
+                    o.push("reason", std.json.Value.Str { value: reason.clone() })
+                    failures.push(move reason)
+                } else if dom_checks.lookup(sel) is .Some(dom_res) {
+                    let text_ok = text_contains.is_empty() || dom_res.text_content.contains(text_contains)
+                    let passed = dom_res.visible && text_ok
+                    o.push("passed", std.json.Value.Bool { value: passed })
+                    let act_obj = std.json.object()
+                    act_obj.push("visible", std.json.Value.Bool { value: dom_res.visible })
+                    act_obj.push("textContent", std.json.Value.Str { value: dom_res.text_content.clone() })
+                    o.push("actual", act_obj.finish())
+                    if !passed {
+                        let reason = if !dom_res.error.is_empty() {
+                            dom_res.error.clone()
+                        } else if !dom_res.visible {
+                            "Selector '$sel' was not visible"
+                        } else {
+                            "Selector '$sel' text '${dom_res.text_content}' did not include '$text_contains'"
+                        }
+                        o.push("reason", std.json.Value.Str { value: reason.clone() })
+                        failures.push(move reason)
+                    }
+                } else {
+                    o.push("passed", std.json.Value.Bool { value: false })
+                    o.push("actual", std.json.Value.Null)
+                    let reason = "Selector '$sel' was not visible"
+                    o.push("reason", std.json.Value.Str { value: reason.clone() })
+                    failures.push(move reason)
+                }
+            },
+
+            _ => {
+                o.push("passed", std.json.Value.Bool { value: false })
+                let reason = "Unknown verify rule kind '$kind'"
+                o.push("reason", std.json.Value.Str { value: reason.clone() })
+                failures.push(move reason)
+            },
+        }
+
+        outcomes.push(o.finish())
+    }
+
+    let summary: Option<str> = if failures.is_empty() {
+        Option.None
+    } else {
+        Option.Some(std.text.join(failures, "; "))
+    }
+
+    VerificationSummary {
+        verified: failures.is_empty(),
+        rules_json: std.json.Value.List { items: outcomes.items },
+        failure_summary: summary,
+    }
+}

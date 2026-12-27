@@ -1,0 +1,59 @@
+namespace yaweb.service.canary.canary_tests
+
+test "runs read-only canary checks against isolated temp DB copy and raises drift_score on failure" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("yaweb-canary-test-")?
+        defer { let _ = tmp.close() catch { _ => () } }
+
+        let db_file = std.path.join(tmp.path(), "openagentweb.db")
+        let handle = yaweb.db.client.open_database(db_file)?
+        defer yaweb.db.client.close_database(move handle)
+
+        let site = yaweb.db.queries.upsert_site(mut handle, "shop.canary.test", "Shop Canary")?
+        let m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "get_catalog",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: false,
+            status: .Published,
+            input_schema_json: r#"{"type":"object","properties":{}}"#,
+            execution_plan_json: r#"{"kind":"http","method":"GET","url":"http://shop.canary.test/catalog"}"#,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.ok","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+
+        let cfg = yaweb.service.runner.action_runner.RunnerConfig {
+            approval_token: "tok",
+            signing_secret: "sec",
+        }
+
+        // 1. Healthy run against temp DB copy
+        http.ClientStubCtrl.on_get("/catalog", 200u16, r#"{"ok":true,"items":3}"#)
+        let run1 = yaweb.service.canary.canary.run_canary_checks(mut handle, cfg, false, 10i64, 50.0, true)?
+        assert run1.used_temp_copy
+        assert run1.total_checked == 1u64
+        assert run1.passed == 1u64
+        assert run1.reports[0].drift_score == 0.0
+
+        // Primary execution_receipts was NOT polluted because execution ran on temp copy!
+        let primary_receipts = yaweb.db.queries.list_receipts(mut handle)?
+        assert primary_receipts.is_empty()
+
+        // 2. Simulate API shape drift -> passed = false, drift_score rises to 50.0, site marked degraded
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/catalog", 200u16, r#"{"broken_schema":true}"#)
+        let run2 = yaweb.service.canary.canary.run_canary_checks(mut handle, cfg, false, 10i64, 50.0, true)?
+        assert run2.failed == 1u64
+        assert !run2.reports[0].passed
+        assert run2.reports[0].drift_score == 50.0
+
+        let checks = yaweb.db.queries.list_recent_drift_checks(mut handle, m.id, 10i64)?
+        assert checks.len() == 2u64
+        assert !checks[0].passed
+        let reloaded_site = yaweb.db.queries.get_site_by_id(mut handle, site.id)?
+        assert reloaded_site is .Some(s) && s.status == "degraded"
+    }
+}

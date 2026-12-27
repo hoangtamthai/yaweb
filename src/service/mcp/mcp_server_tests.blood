@@ -1,0 +1,90 @@
+namespace yaweb.service.mcp.mcp_server_tests
+
+test "exposes published <domain>.<action_name> MCP tools, executes read/write/irreversible, and refreshes on publish" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/demo/items/42", 200u16, r#"{"ok":true,"item":{"id":"42","name":"Mechanical Action Keyboard"}}"#)
+        http.ClientStubCtrl.on_post("/demo/bookings", 201u16, r#"{"ok":true,"status":"confirmed","booking_id":"bk_1"}"#)
+        http.ClientStubCtrl.on_post("/demo/payments/charge", 201u16, r#"{"ok":true,"charged":true}"#)
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let seeded = yaweb.db.seed.seed_database(mut handle, "http://demo.local")?
+        let cfg = yaweb.service.runner.action_runner.RunnerConfig {
+            approval_token: "approve-123",
+            signing_secret: "mcp-test-secret",
+        }
+        let ctx = yaweb.service.mcp.mcp_server.new_context(cfg)
+        let session = yaweb.service.mcp.mcp_server.create_session(mut handle, mut ctx)?
+
+        // 1. Handshake initialize + notifications/initialized
+        let init_msg = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}"#
+        let _ = session.feed(std.bytes.of_str(init_msg).view_of())
+        let _ = session.take_outbound()
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).view_of())
+
+        // 2. tools/list returns all 3 seeded <domain>.<action_name> tools
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).view_of())
+        let out_list = session.take_outbound()
+        assert out_list.len() == 1u64
+        let list_txt = out_list[0].bytes.to_str()?
+        assert list_txt.contains("demo.yaweb.local.get_item")
+        assert list_txt.contains("demo.yaweb.local.create_booking")
+        assert list_txt.contains("demo.yaweb.local.charge_payment")
+
+        // 3. tools/call READ tool
+        let call_read = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"demo.yaweb.local.get_item","arguments":{"id":"42"}}}"#
+        if session.feed(std.bytes.of_str(call_read).view_of()) is .Some(ev) {
+            yaweb.service.mcp.mcp_server.handle_event(mut session, mut handle, mut ctx, ev)
+        }
+        let out_read = session.take_outbound()
+        assert out_read.len() == 1u64
+        let read_txt = out_read[0].bytes.to_str()?
+        assert read_txt.contains("Mechanical Action Keyboard")
+
+        // 4. tools/call WRITE_IRREVERSIBLE rejected without _approval_token
+        let call_denied = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"demo.yaweb.local.charge_payment","arguments":{"order_id":"ord-1","amount_cents":2500}}}"#
+        if session.feed(std.bytes.of_str(call_denied).view_of()) is .Some(ev) {
+            yaweb.service.mcp.mcp_server.handle_event(mut session, mut handle, mut ctx, ev)
+        }
+        let out_denied = session.take_outbound()
+        let denied_txt = out_denied[0].bytes.to_str()?
+        assert denied_txt.contains("isError") && denied_txt.contains("write_irreversible")
+
+        // 5. tools/call WRITE_IRREVERSIBLE succeeds WITH _approval_token
+        let call_ok = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"demo.yaweb.local.charge_payment","arguments":{"order_id":"ord-1","amount_cents":2500,"_approval_token":"approve-123","_idempotency_key":"mcp-c1"}}}"#
+        if session.feed(std.bytes.of_str(call_ok).view_of()) is .Some(ev) {
+            yaweb.service.mcp.mcp_server.handle_event(mut session, mut handle, mut ctx, ev)
+        }
+        let out_ok = session.take_outbound()
+        let ok_txt = out_ok[0].bytes.to_str()?
+        assert ok_txt.contains("charged")
+
+        // 6. Dynamic refresh when a draft manifest is published
+        let draft = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: seeded.site_id.clone(),
+            action_name: "lookup_item_v2",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: false,
+            status: .Draft,
+            input_schema_json: r#"{"type":"object","properties":{"id":{"type":"string","default":"42"}}}"#,
+            execution_plan_json: r#"{"kind":"http","method":"GET","url":"http://demo.local/demo/items/{{id}}"}"#,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+        let changed_before = yaweb.service.mcp.mcp_server.refresh_session_catalog(mut session, mut handle, mut ctx)?
+        assert !changed_before
+
+        let _ = yaweb.db.queries.update_manifest_status(mut handle, draft.id, .Published)?
+        let changed_after = yaweb.service.mcp.mcp_server.refresh_session_catalog(mut session, mut handle, mut ctx)?
+        assert changed_after
+        let _ = session.take_outbound()
+
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#).view_of())
+        let out_after = session.take_outbound()
+        assert out_after[0].bytes.to_str()?.contains("demo.yaweb.local.lookup_item_v2")
+    }
+}

@@ -1,0 +1,279 @@
+namespace yaweb.service.indexer.recorder
+
+pub struct RecordSessionResult {
+    pub site: str,
+    pub url: str,
+    pub trace_zip_path: str,
+    pub har_path: str,
+    pub accessibility_path: str,
+    pub forms_captured: u64,
+}
+
+priv fn sanitize_filename(input: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let ch = input.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 46u8
+            || ch == 95u8
+            || ch == 45u8
+        b.push_byte(if ok { ch } else { 95u8 })
+    }
+    b.to_str() catch { _ => "recording" }
+}
+
+priv fn capture_dom_script() -> str {
+    r#"(() => {
+  const forms = Array.from(document.querySelectorAll('form')).map((form, formIdx) => {
+    const fields = [];
+    form.querySelectorAll('input, select, textarea').forEach((el) => {
+      const tag = el.tagName.toLowerCase();
+      const type = tag === 'select' ? 'select' : tag === 'textarea' ? 'textarea' : (el.type || 'text');
+      if (type === 'submit' || type === 'button' || type === 'reset') return;
+      const name = el.name || el.id || '';
+      if (!name) return;
+      let labelText = null;
+      if (el.id) {
+        const lbl = document.querySelector('label[for="' + el.id + '"]');
+        if (lbl && lbl.textContent) labelText = lbl.textContent.trim();
+      }
+      if (!labelText) {
+        const parent = el.closest('label');
+        if (parent && parent.textContent) labelText = parent.textContent.trim();
+      }
+      if (!labelText) labelText = el.getAttribute('aria-label');
+      const testId = el.getAttribute('data-testid');
+      const selector = testId ? '[data-testid="' + testId + '"]' : el.id ? '#' + el.id : tag + '[name="' + name + '"]';
+      const f = {
+        name,
+        type,
+        label: labelText,
+        placeholder: el.getAttribute('placeholder'),
+        required: el.hasAttribute('required'),
+        value: el.value || '',
+        selector,
+        testId
+      };
+      if (tag === 'select') {
+        f.options = Array.from(el.options).map((o) => o.value).filter(Boolean);
+      }
+      fields.push(f);
+    });
+    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+    const submitTestId = submitBtn ? submitBtn.getAttribute('data-testid') : null;
+    const submitSelector = submitBtn
+      ? (submitTestId ? '[data-testid="' + submitTestId + '"]' : submitBtn.id ? '#' + submitBtn.id : 'form:nth-of-type(' + (formIdx + 1) + ') button')
+      : null;
+    return {
+      id: form.id || null,
+      action: form.getAttribute('action') || window.location.pathname,
+      method: (form.getAttribute('method') || 'GET').toUpperCase(),
+      submitText: submitBtn ? ((submitBtn.textContent || submitBtn.getAttribute('value') || '').trim() || null) : null,
+      submitSelector,
+      fields
+    };
+  });
+  const interactiveElements = Array.from(document.querySelectorAll('button, a[href], [role="button"]')).slice(0, 100).map((el) => ({
+    tag: el.tagName.toLowerCase(),
+    role: el.getAttribute('role'),
+    name: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 120),
+    testId: el.getAttribute('data-testid'),
+    href: el.getAttribute('href')
+  })).filter((x) => x.name.length > 0 || x.testId !== null);
+  return {
+    url: window.location.href,
+    title: document.title || '',
+    forms,
+    interactiveElements,
+    capturedRequests: window.__yawebCapturedRequests || []
+  };
+})()"#
+}
+
+priv fn build_synthetic_har(
+    start_url: str,
+    status: u64,
+    dom_data: std.json.Value,
+) -> std.json.Value {
+    let entries: Vec<std.json.Value> = Vec.new()
+
+    // 1. Include page navigation entry
+    let nav_req = std.json.object()
+    nav_req.push("method", std.json.Value.Str { value: "GET" })
+    nav_req.push("url", std.json.Value.Str { value: start_url.clone() })
+    let nav_resp = std.json.object()
+    nav_resp.push("status", std.json.Value.from_u64(if status == 0u64 { 200u64 } else { status }))
+    let nav_content = std.json.object()
+    nav_content.push("mimeType", std.json.Value.Str { value: "text/html" })
+    nav_resp.push("content", nav_content.finish())
+    let nav_entry = std.json.object()
+    nav_entry.push("request", nav_req.finish())
+    nav_entry.push("response", nav_resp.finish())
+    entries.push(nav_entry.finish())
+
+    // 2. Include any captured fetch/XHR requests (or synthesize from captured forms)
+    let (origin, _, _, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(start_url)
+    if dom_data.get_view("capturedRequests") is .Some(reqs) {
+        for i in 0..reqs.len() {
+            let r = reqs.at(i) catch { _ => std.json.Value.Null }
+            if r.is_object() {
+                entries.push(r)
+            }
+        }
+    }
+
+    if dom_data.get_view("forms") is .Some(forms) {
+        for i in 0..forms.len() {
+            let form = forms.at(i) catch { _ => std.json.Value.Null }
+            let method = if form.get_view("method") is .Some(m) { m.as_str() ?? "POST" } else { "POST" }
+            let action = if form.get_view("action") is .Some(a) { a.as_str() ?? "/" } else { "/" }
+            let form_url = if action.starts_with("http://") || action.starts_with("https://") {
+                action
+            } else if action.starts_with("/") {
+                "$origin$action"
+            } else {
+                "$origin/$action"
+            }
+
+            let body_obj = std.json.object()
+            let field_count: u64 = 0u64
+            if form.get_view("fields") is .Some(fields) {
+                for j in 0..fields.len() {
+                    let f = fields.at(j) catch { _ => std.json.Value.Null }
+                    let fname = if f.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+                    if fname.is_empty() { continue }
+                    let ftype = if f.get_view("type") is .Some(t) { t.as_str() ?? "text" } else { "text" }
+                    let fval = if f.get_view("value") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let sample = if ftype == "number" {
+                        let parsed_i = std.num.parse_i64(fval) catch { _ => 1i64 }
+                        std.json.Value.from_i64(parsed_i)
+                    } else if ftype == "checkbox" {
+                        std.json.Value.Bool { value: true }
+                    } else {
+                        std.json.Value.Str { value: if fval.is_empty() { "sample" } else { fval } }
+                    }
+                    body_obj.push(fname, sample)
+                    field_count += 1u64
+                }
+            }
+
+            if field_count > 0u64 {
+                let f_req = std.json.object()
+                f_req.push("method", std.json.Value.Str { value: method })
+                f_req.push("url", std.json.Value.Str { value: form_url })
+                let post_data = std.json.object()
+                post_data.push("mimeType", std.json.Value.Str { value: "application/json" })
+                post_data.push("text", std.json.Value.Str { value: body_obj.finish().encode() })
+                f_req.push("postData", post_data.finish())
+
+                let f_resp = std.json.object()
+                f_resp.push("status", std.json.Value.from_u64(200u64))
+                let f_ct = std.json.object()
+                f_ct.push("mimeType", std.json.Value.Str { value: "application/json" })
+                f_resp.push("content", f_ct.finish())
+
+                let f_entry = std.json.object()
+                f_entry.push("request", f_req.finish())
+                f_entry.push("response", f_resp.finish())
+                entries.push(f_entry.finish())
+            }
+        }
+    }
+
+    let log_obj = std.json.object()
+    log_obj.push("entries", std.json.Value.List { items: entries.items })
+    let root = std.json.object()
+    root.push("log", log_obj.finish())
+    root.finish()
+}
+
+pub fn record_session(
+    url: str,
+    site_override: str = "",
+    out_dir: str = "./recordings",
+    actions_json: str = "",
+    timeout_ms: u64 = 15000u64,
+    browser_override: str = "",
+) -> RecordSessionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { yaweb.utils.error.YawebError } {
+    let logger = yaweb.utils.logger.new("RECORD")
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        fail yaweb.utils.error.indexer_error("Invalid URL for recording: $url")
+    }
+    let (_, hostname, _, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(url)
+    let site = if site_override.trim().is_empty() { hostname } else { site_override.trim() }
+
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to create output directory '$out_dir'")
+    }
+
+    yaweb.utils.logger.log(logger, "Recording with blood-browser: $url")
+    let eval_res = yaweb.utils.browser.eval_page(
+        url,
+        capture_dom_script(),
+        actions_json,
+        timeout_ms,
+        browser_override,
+    )?
+
+    let forms_captured: u64 = if eval_res.data.get_view("forms") is .Some(f) { f.len() } else { 0u64 }
+
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let stamp = sanitize_filename(now_iso)
+    let base_name = "${sanitize_filename(site)}-$stamp"
+    let har_path = std.path.join(out_dir, "$base_name.har")
+    let acc_path = std.path.join(out_dir, "$base_name.accessibility.json")
+    let zip_path = std.path.join(out_dir, "$base_name.trace.zip")
+
+    let har_val = build_synthetic_har(url, eval_res.status, eval_res.data.clone())
+    let har_json = har_val.encode()
+
+    let acc_obj = std.json.object()
+    acc_obj.push("url", std.json.Value.Str { value: eval_res.url.clone() })
+    acc_obj.push("title", std.json.Value.Str { value: eval_res.title.clone() })
+    acc_obj.push("capturedAt", std.json.Value.Str { value: now_iso.clone() })
+    acc_obj.push("forms", eval_res.data.get("forms") catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } })
+    acc_obj.push("interactiveElements", eval_res.data.get("interactiveElements") catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } })
+    let acc_json = acc_obj.finish().encode()
+
+    let meta_obj = std.json.object()
+    meta_obj.push("site", std.json.Value.Str { value: site.clone() })
+    meta_obj.push("startUrl", std.json.Value.Str { value: url.clone() })
+    meta_obj.push("recordedAt", std.json.Value.Str { value: now_iso })
+    meta_obj.push("engine", std.json.Value.Str { value: "blood-browser" })
+    let meta_json = meta_obj.finish().encode()
+
+    std.sys.write_text(har_path, har_json) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to write HAR file")
+    }
+    std.sys.write_text(acc_path, acc_json) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to write accessibility snapshot")
+    }
+
+    let archive = zip.Archive.new()
+    archive.put("recording.har", std.bytes.of_str(har_json).view_of(), .Deflated) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to add recording.har to zip")
+    }
+    archive.put("accessibility.json", std.bytes.of_str(acc_json).view_of(), .Deflated) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to add accessibility.json to zip")
+    }
+    archive.put("metadata.json", std.bytes.of_str(meta_json).view_of(), .Deflated) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to add metadata.json to zip")
+    }
+    let zip_bytes = archive.to_bytes()
+    std.sys.Fs.write(zip_path, zip_bytes) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to write trace.zip")
+    }
+
+    yaweb.utils.logger.log(logger, "Saved trace archive: $zip_path (forms=$forms_captured)")
+
+    RecordSessionResult {
+        site: site,
+        url: url.clone(),
+        trace_zip_path: zip_path,
+        har_path: har_path,
+        accessibility_path: acc_path,
+        forms_captured: forms_captured,
+    }
+}

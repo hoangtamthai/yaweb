@@ -1,0 +1,95 @@
+namespace yaweb.lib.manifest_schema_tests
+
+test "validates valid HTTP manifest with Playwright fallback" {
+    let m = yaweb.lib.manifest_schema.ActionManifest {
+        id: "22222222-2222-4222-8222-222222222222",
+        site_id: "11111111-1111-4111-8111-111111111111",
+        action_name: "create_booking",
+        version: 1i64,
+        side_effect: .WriteReversible,
+        requires_auth: false,
+        status: .Published,
+        input_schema_json: r#"{"type":"object","properties":{"guest_name":{"type":"string","minLength":2},"guests":{"type":"integer","minimum":1,"default":2},"tier":{"type":"string","enum":["standard","vip"]}},"required":["guest_name"],"additionalProperties":false}"#,
+        execution_plan_json: r#"{"kind":"http","method":"POST","url":"https://example.com/api/bookings","contentType":"json","body":{"guest_name":"{{guest_name}}","guests":"{{guests}}"},"fallback":{"kind":"playwright","url":"https://example.com/bookings/new","steps":[{"action":"fill","locator":{"strategy":"label","text":"Guest Name"},"value":"{{guest_name}}"},{"action":"click","locator":{"strategy":"role","role":"button","name":"Book"}}]}}"#,
+        verify_rules_json: r#"[{"kind":"http_status","expected":[200,201]},{"kind":"json_path_equals","path":"$.status","expected":"confirmed"}]"#,
+        drift_score: 0.0,
+        created_at: "2026-12-26 00:00:00",
+    }
+    yaweb.lib.manifest_schema.validate_manifest(m)?
+
+    // Runtime input validation + defaults
+    let args = std.json.Value.parse(r#"{"guest_name":"Ada Lovelace","tier":"vip"}"#)?
+    let merged = yaweb.lib.manifest_schema.validate_action_input(m.input_schema_json, args)?
+    assert merged.get("guests")?.as_i64() == .Some(2i64)
+    assert merged.get("tier")?.as_str() == .Some("vip")
+
+    // Rejects unknown property when additionalProperties is false
+    let extra = std.json.Value.parse(r#"{"guest_name":"Ada","extra":true}"#)?
+    let extra_failed = false
+    let _ = yaweb.lib.manifest_schema.validate_action_input(m.input_schema_json, extra) catch {
+        _ => {
+            extra_failed = true
+            std.json.Value.Null
+        }
+    }
+    assert extra_failed
+
+    // Rejects invalid enum
+    let bad_enum = std.json.Value.parse(r#"{"guest_name":"Ada","tier":"platinum"}"#)?
+    let enum_failed = false
+    let _ = yaweb.lib.manifest_schema.validate_action_input(m.input_schema_json, bad_enum) catch {
+        _ => {
+            enum_failed = true
+            std.json.Value.Null
+        }
+    }
+    assert enum_failed
+}
+
+test "rejects bad action_name, missing required property, empty verify_rules, and invalid regex" {
+    let base_schema = r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#
+    let base_plan = r#"{"kind":"http","method":"GET","url":"https://example.com/items/{{id}}"}"#
+    let base_rules = r#"[{"kind":"http_status","expected":200}]"#
+
+    let bad_name = yaweb.lib.manifest_schema.ActionManifest {
+        id: "1", site_id: "s1", action_name: "BadName!", version: 1i64,
+        side_effect: .Read, requires_auth: false, status: .Draft,
+        input_schema_json: base_schema.clone(), execution_plan_json: base_plan.clone(), verify_rules_json: base_rules.clone(),
+        drift_score: 0.0, created_at: "",
+    }
+    let failed_name = false
+    yaweb.lib.manifest_schema.validate_manifest(bad_name) catch { _ => { failed_name = true } }
+    assert failed_name
+
+    let bad_req = yaweb.lib.manifest_schema.ActionManifest {
+        id: "2", site_id: "s1", action_name: "get_item", version: 1i64,
+        side_effect: .Read, requires_auth: false, status: .Draft,
+        input_schema_json: r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["missing"]}"#,
+        execution_plan_json: base_plan.clone(), verify_rules_json: base_rules.clone(),
+        drift_score: 0.0, created_at: "",
+    }
+    let failed_req = false
+    yaweb.lib.manifest_schema.validate_manifest(bad_req) catch { _ => { failed_req = true } }
+    assert failed_req
+
+    let empty_rules = yaweb.lib.manifest_schema.ActionManifest {
+        id: "3", site_id: "s1", action_name: "get_item", version: 1i64,
+        side_effect: .Read, requires_auth: false, status: .Draft,
+        input_schema_json: base_schema.clone(), execution_plan_json: base_plan.clone(), verify_rules_json: "[]",
+        drift_score: 0.0, created_at: "",
+    }
+    let failed_rules = false
+    yaweb.lib.manifest_schema.validate_manifest(empty_rules) catch { _ => { failed_rules = true } }
+    assert failed_rules
+
+    let bad_regex = yaweb.lib.manifest_schema.ActionManifest {
+        id: "4", site_id: "s1", action_name: "get_item", version: 1i64,
+        side_effect: .Read, requires_auth: false, status: .Draft,
+        input_schema_json: base_schema.clone(), execution_plan_json: base_plan.clone(),
+        verify_rules_json: r#"[{"kind":"url_matches","pattern":"[invalid("}]"#,
+        drift_score: 0.0, created_at: "",
+    }
+    let failed_regex = false
+    yaweb.lib.manifest_schema.validate_manifest(bad_regex) catch { _ => { failed_regex = true } }
+    assert failed_regex
+}

@@ -1,0 +1,27 @@
+namespace yaweb.db.schema.drift_checks
+
+pub struct DriftCheckRow {
+    pub id: str,
+    pub manifest_id: str,
+    pub passed: bool,
+    pub failure_reason: Option<str>,
+    pub snapshot_diff: Option<str>,
+    pub checked_at: str,
+}
+
+pub fn drift_check_to_json(c: DriftCheckRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: c.id.clone() })
+    o.push("manifestId", std.json.Value.Str { value: c.manifest_id.clone() })
+    o.push("passed", std.json.Value.from_i64(if c.passed { 1i64 } else { 0i64 }))
+    match c.failure_reason {
+        .Some(r) => o.push("failureReason", std.json.Value.Str { value: r.clone() }),
+        .None => o.push("failureReason", std.json.Value.Null),
+    }
+    match c.snapshot_diff {
+        .Some(d) => o.push("snapshotDiff", std.json.Value.Str { value: d.clone() }),
+        .None => o.push("snapshotDiff", std.json.Value.Null),
+    }
+    o.push("checkedAt", std.json.Value.Str { value: c.checked_at.clone() })
+    o.finish()
+}

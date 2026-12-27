@@ -1,0 +1,168 @@
+namespace yaweb.service.runner.template
+
+priv fn lookup_param(params: std.json.Value, key_path: str) -> Option<std.json.Value> {
+    if params.get_view(key_path) is .Some(_) {
+        let v = params.get(key_path) catch { _ => return .None }
+        return .Some(v)
+    }
+    let parts = key_path.split(".")
+    let cur = params.clone()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if cur.get_view(p) is .Some(_) {
+            cur = cur.get(p) catch { _ => return .None }
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn value_to_inline_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "",
+        _ => v.encode(),
+    }
+}
+
+pub fn interpolate_string(
+    template: str,
+    params: std.json.Value,
+    encode_uri: bool = false,
+) -> str fails { yaweb.utils.error.YawebError } {
+    let out = ""
+    let pos: u64 = 0u64
+    let n = template.len()
+
+    while pos < n {
+        let open = template.find_from("{{", pos) catch { _ => n }
+        if open >= n {
+            out.push(template[pos..n].clone())
+            break
+        }
+        out.push(template[pos..open].clone())
+        let close = template.find_from("}}", open + 2u64) catch {
+            _ => {
+                out.push(template[open..n].clone())
+                break
+            }
+        }
+        let key = template[(open + 2u64)..close].trim()
+        let .Some(val) = lookup_param(params, key) else {
+            fail yaweb.utils.error.input_validation_error("Missing template parameter '{{$key}}'")
+        }
+        if val.is_null() {
+            fail yaweb.utils.error.input_validation_error("Null template parameter '{{$key}}'")
+        }
+        let s = value_to_inline_str(val)
+        if encode_uri {
+            std.enc.push_percent(mut out, s, .Component)
+        } else {
+            out.push(s)
+        }
+        pos = close + 2u64
+    }
+
+    out
+}
+
+pub fn interpolate_url(template_url: str, params: std.json.Value) -> str fails { yaweb.utils.error.YawebError } {
+    let t = template_url.trim()
+    if t.starts_with("{{") && t.ends_with("}}") {
+        let inner = t[2u64..(t.len() - 2u64)]
+        let has_more = (inner.find("{{") catch { _ => inner.len() }) < inner.len()
+        if !has_more {
+            return interpolate_string(t, params, false)?
+        }
+    }
+    interpolate_string(template_url, params, true)?
+}
+
+pub fn interpolate_json_value(
+    template: std.json.Value,
+    params: std.json.Value,
+) -> std.json.Value from {} fails { yaweb.utils.error.YawebError } {
+    match template {
+        .Str { value } => {
+            let t = value.trim()
+            if t.starts_with("{{") && t.ends_with("}}") {
+                let inner = t[2u64..(t.len() - 2u64)].trim()
+                let has_more = (inner.find("{{") catch { _ => inner.len() }) < inner.len()
+                if !has_more {
+                    let .Some(v) = lookup_param(params, inner) else {
+                        fail yaweb.utils.error.input_validation_error("Missing template parameter '{{$inner}}'")
+                    }
+                    return v.clone()
+                }
+            }
+            let rendered = interpolate_string(value, params, false)?
+            std.json.Value.Str { value: rendered }
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let item = interpolate_json_value(items[i].clone(), params)?
+                out.push(move item)
+            }
+            std.json.Value.List { items: out.items }
+        },
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                let rendered = interpolate_json_value(values[i].clone(), params)?
+                o.push(keys[i].clone(), rendered)
+            }
+            o.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+pub fn resolve_json_path(data: std.json.Value, raw_path: str) -> Option<std.json.Value> {
+    let trimmed = raw_path.trim()
+    let norm = if trimmed.starts_with("$.") {
+        trimmed[2u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("$") {
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if norm.is_empty() {
+        return .Some(data.clone())
+    }
+
+    let cur = data.clone()
+    let i: u64 = 0u64
+    let n = norm.len()
+
+    while i < n {
+        let ch = norm.byte(i)
+        if ch == 46u8 {
+            i += 1u64
+            continue
+        }
+        if ch == 91u8 {
+            // Array index [digits]
+            let close = norm.find_from("]", i + 1u64) catch { _ => return .None }
+            let idx_str = norm[(i + 1u64)..close].clone()
+            let idx = std.num.parse_u64(idx_str) catch { _ => return .None }
+            if !cur.is_array() || idx >= cur.len() { return .None }
+            cur = cur.at(idx) catch { _ => return .None }
+            i = close + 1u64
+        } else {
+            let start = i
+            while i < n && norm.byte(i) != 46u8 && norm.byte(i) != 91u8 {
+                i += 1u64
+            }
+            let key = norm[start..i].clone()
+            if !cur.is_object() { return .None }
+            if cur.get_view(key) is .None { return .None }
+            cur = cur.get(key) catch { _ => return .None }
+        }
+    }
+
+    .Some(cur)
+}

@@ -1,0 +1,195 @@
+namespace yaweb.api.router.dashboard
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+}
+
+priv fn stat_card(title: str, value: str) -> str {
+    "<div class=\"stat-card\"><div class=\"stat-label\">$title</div><div class=\"stat-value\">$value</div></div>"
+}
+
+priv fn metric_badge(label: str, value: str, kind: str) -> str {
+    let cls = match kind {
+        "success" => "badge badge-success",
+        "fail" => "badge badge-fail",
+        _ => "badge badge-neutral",
+    }
+    "<div class=\"$cls\"><span class=\"badge-label\">$label</span><span class=\"badge-val\">$value</span></div>"
+}
+
+pub fn render_dashboard(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    env: yaweb.utils.env.EnvConfig,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    query: Map<str, str>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+    let user_key = query.lookup("key") ?? ""
+    if user_key != env.debug_key {
+        return http.Response.text(403u16, "Unauthorized")
+    }
+
+    if query.lookup("publish") is .Some(pub_id) && !pub_id.is_empty() {
+        let _ = try { let _ = yaweb.db.queries.update_manifest_status(mut handle, pub_id, .Published)? }
+        return http.Response.empty(302u16).with_header("Location", "/dashboard?key=$user_key")
+    }
+
+    if query.lookup("canary") is .Some(_) {
+        let _ = try {
+            let _ = yaweb.service.canary.canary.run_canary_checks(
+                mut handle,
+                runner_cfg,
+                false,
+                env.canary_window_size.to_i64(),
+                env.drift_degraded_threshold,
+                true,
+            )?
+        }
+        return http.Response.empty(302u16).with_header("Location", "/dashboard?key=$user_key")
+    }
+
+    let stats = yaweb.db.queries.get_dashboard_stats(mut handle)
+    let manifests = yaweb.db.queries.list_manifests(mut handle) catch { _ => Vec.new() }
+    let receipts = yaweb.db.queries.list_receipts(mut handle, "", 15i64) catch { _ => Vec.new() }
+    let checks = yaweb.db.queries.list_recent_drift_checks(mut handle, "", 15i64) catch { _ => Vec.new() }
+    let mode_raw = yaweb.db.client.journal_mode(mut handle)
+
+    let verify_rate = if stats.total_receipts > 0i64 {
+        let pct = (stats.verified_receipts.to_f64() / stats.total_receipts.to_f64()) * 100.0
+        let rounded = (pct * 10.0).to_i64().to_f64() / 10.0
+        "${rounded}%"
+    } else {
+        "N/A"
+    }
+    let canary_pass = stats.total_drift_checks - stats.failed_drift_checks
+
+    let h = ""
+    h.push(r#"<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>yaweb dashboard</title>
+<style>
+:root { --bg:#393939; --bg2:#2a2a2a; --fg:#fff1e3; --fg2:#fff1e380; --border:#fff1e340; --accent:#e67c99; --blue:#007aff; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:"Genty Sans",-apple-system,"Roboto",sans-serif; padding:1.5rem; display:flex; justify-content:center; }
+.wrap { width:100%; max-width:64rem; animation:fadeIn .3s ease-out; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
+.hero { display:flex; justify-content:center; margin:1rem 0 2.5rem; }
+.hero-box { position:relative; }
+.sq { position:absolute; width:40px; height:40px; background:var(--fg); }
+.sq-tl { top:-10px; left:-10px; } .sq-br { bottom:-10px; right:-10px; }
+h1 { position:relative; z-index:2; background:var(--bg); padding:.35rem 1.5rem; font-size:2.6rem; font-weight:700; }
+section { margin-bottom:2.25rem; }
+.sec-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; gap:1rem; flex-wrap:wrap; }
+h2 { font-size:1.15rem; font-weight:600; }
+.sub { font-size:.8rem; color:var(--fg2); margin-top:.2rem; }
+.badges { display:flex; flex-wrap:wrap; gap:.65rem; margin-bottom:1rem; }
+.badge { display:inline-flex; gap:.5rem; align-items:center; padding:.3rem .75rem; border-radius:10px; font-size:.8rem; }
+.badge-neutral { background:#fff1e325; color:var(--fg); }
+.badge-success { background:#22c55e30; color:#4ade80; }
+.badge-fail { background:#ef444430; color:#f87171; }
+.badge-label { text-transform:uppercase; font-size:.72rem; }
+.badge-val { font-weight:700; }
+.cards { display:flex; flex-wrap:wrap; gap:1rem; }
+.stat-card { flex:1; min-width:9rem; background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:1rem; text-align:center; transition:border-color .2s; }
+.stat-card:hover { border-color:var(--accent); }
+.stat-label { font-size:.72rem; color:var(--fg2); text-transform:uppercase; letter-spacing:.05em; }
+.stat-value { font-size:1.45rem; font-weight:700; margin-top:.25rem; }
+.table-wrap { overflow-x:auto; background:var(--bg2); border:1px solid var(--border); border-radius:10px; }
+table { width:100%; border-collapse:collapse; font-size:.85rem; }
+th,td { text-align:left; padding:.7rem .85rem; border-bottom:1px solid var(--border); }
+thead tr { background:var(--bg); }
+tbody tr:last-child td { border-bottom:none; }
+tbody tr:hover td { background:#e67c9914; }
+.mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.78rem; }
+.accent { color:var(--accent); }
+.btn { display:inline-block; text-decoration:none; color:var(--fg); background:var(--accent); padding:.45rem 1rem; border-radius:10px; font-size:.85rem; font-weight:600; }
+.btn-pub { background:#16a34a; padding:.25rem .65rem; font-size:.75rem; border-radius:6px; color:#fff; text-decoration:none; }
+.bar-bg { width:6rem; height:8px; background:var(--bg); border-radius:999px; overflow:hidden; display:inline-block; vertical-align:middle; margin-right:.4rem; }
+.bar-fill { height:100%; }
+.pill { padding:.15rem .5rem; border-radius:6px; font-size:.72rem; }
+.p-green { background:#22c55e30; color:#4ade80; }
+.p-yellow { background:#eab30830; color:#fde047; }
+.p-red { background:#ef444430; color:#f87171; }
+</style></head><body><div class="wrap">
+<div class="hero"><div class="hero-box"><div class="sq sq-tl"></div><h1>yaweb dashboard</h1><div class="sq sq-br"></div></div></div>
+"#)
+
+    // Stats section
+    h.push("<section><div class=\"sec-head\"><div><h2>Action Index Stats</h2><div class=\"sub\">Pure-Blood native binary · bsqlite WAL store · blood-browser</div></div></div><div class=\"badges\">")
+    h.push(metric_badge("SQLite Mode", mode_raw, "neutral"))
+    h.push(metric_badge("Verified Receipts", verify_rate, if stats.failed_receipts == 0i64 { "success" } else { "fail" }))
+    h.push(metric_badge("Canary Pass", "${canary_pass}", "success"))
+    h.push(metric_badge("Canary Fail", "${stats.failed_drift_checks}", if stats.failed_drift_checks > 0i64 { "fail" } else { "neutral" }))
+    h.push("</div><div class=\"cards\">")
+    h.push(stat_card("Sites", "${stats.total_sites}"))
+    h.push(stat_card("Routes", "${stats.total_routes}"))
+    h.push(stat_card("Published Actions", "${stats.published_manifests}"))
+    h.push(stat_card("Drafts", "${stats.draft_manifests}"))
+    h.push(stat_card("Receipts", "${stats.total_receipts}"))
+    h.push("</div></section>")
+
+    // Manifests table
+    h.push("<section><div class=\"sec-head\"><div><h2>Action Manifests</h2><div class=\"sub\">Versioned contracts and rolling drift telemetry</div></div>")
+    h.push("<a class=\"btn\" href=\"/dashboard?key=${html_escape(user_key)}&canary=true\">Run Canary Checks</a></div>")
+    h.push("<div class=\"table-wrap\"><table><thead><tr><th>Tool Name</th><th>Ver</th><th>Side Effect</th><th>Mode</th><th>Status</th><th>Drift Score</th><th>Action</th></tr></thead><tbody>")
+    if manifests.is_empty() {
+        h.push("<tr><td colspan=\"7\" style=\"text-align:center;color:var(--fg2)\">No manifests indexed yet</td></tr>")
+    } else {
+        for i in 0..manifests.len() {
+            let s = manifests[i].site
+            let m = manifests[i].manifest
+            let se = yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect)
+            let se_cls = match m.side_effect {
+                .Read => "pill p-green",
+                .WriteReversible => "pill p-yellow",
+                .WriteIrreversible => "pill p-red",
+            }
+            let bar_color = if m.drift_score > 80.0 { "#ef4444" } else if m.drift_score > 40.0 { "#eab308" } else { "#22c55e" }
+            let kind = yaweb.lib.manifest_schema.execution_plan_kind(m)
+            let st = yaweb.lib.manifest_schema.manifest_status_to_str(m.status)
+            let act_cell = if m.status != .Published {
+                "<a class=\"btn-pub\" href=\"/dashboard?key=${html_escape(user_key)}&publish=${html_escape(m.id)}\">Publish</a>"
+            } else {
+                "<span style=\"color:var(--fg2);font-size:.75rem\">Active</span>"
+            }
+            h.push("<tr><td class=\"mono accent\">${html_escape(s.domain)}.${html_escape(m.action_name)}</td><td>v${m.version}</td><td><span class=\"$se_cls\">$se</span></td><td class=\"mono\">$kind</td><td style=\"text-transform:uppercase;font-size:.75rem;font-weight:600\">$st</td><td><span class=\"bar-bg\"><span class=\"bar-fill\" style=\"display:block;width:${m.drift_score}%;background:$bar_color\"></span></span><span class=\"mono\">${m.drift_score}%</span></td><td>$act_cell</td></tr>")
+        }
+    }
+    h.push("</tbody></table></div></section>")
+
+    // Receipts table
+    h.push("<section><div class=\"sec-head\"><div><h2>Recent Execution Receipts</h2><div class=\"sub\">Append-only HMAC-SHA256 signed verification proof</div></div></div><div class=\"table-wrap\"><table><thead><tr><th>Receipt ID</th><th>Actor</th><th>Mode</th><th>Verified</th><th>Duration</th><th>Idempotency Key</th><th>Created</th></tr></thead><tbody>")
+    if receipts.is_empty() {
+        h.push("<tr><td colspan=\"7\" style=\"text-align:center;color:var(--fg2)\">No executions recorded yet</td></tr>")
+    } else {
+        for i in 0..receipts.len() {
+            let r = receipts[i]
+            let rid_short = if r.id.len() > 8u64 { r.id[0u64..8u64].clone() } else { r.id.clone() }
+            let ver_pill = if r.verified { "<span class=\"pill p-green\">VERIFIED</span>" } else { "<span class=\"pill p-red\">FAILED</span>" }
+            let idem_txt = r.idempotency_key ?? "—"
+            h.push("<tr><td class=\"mono\">$rid_short...</td><td>${html_escape(r.actor_id)}</td><td class=\"mono\">${html_escape(r.execution_mode)}</td><td>$ver_pill</td><td class=\"mono\">${r.duration_ms}ms</td><td class=\"mono\" style=\"color:var(--fg2)\">${html_escape(idem_txt)}</td><td style=\"color:var(--fg2);font-size:.75rem\">${html_escape(r.created_at)}</td></tr>")
+        }
+    }
+    h.push("</tbody></table></div></section>")
+
+    // Drift checks table
+    h.push("<section><div class=\"sec-head\"><div><h2>Canary Drift Checks</h2><div class=\"sub\">Latest read-only verification runs</div></div></div><div class=\"table-wrap\"><table><thead><tr><th>Check ID</th><th>Manifest</th><th>Status</th><th>Failure Reason</th><th>Checked At</th></tr></thead><tbody>")
+    if checks.is_empty() {
+        h.push("<tr><td colspan=\"5\" style=\"text-align:center;color:var(--fg2)\">No canary checks recorded yet</td></tr>")
+    } else {
+        for i in 0..checks.len() {
+            let c = checks[i]
+            let cid_short = if c.id.len() > 8u64 { c.id[0u64..8u64].clone() } else { c.id.clone() }
+            let mid_short = if c.manifest_id.len() > 8u64 { c.manifest_id[0u64..8u64].clone() } else { c.manifest_id.clone() }
+            let st_pill = if c.passed { "<span class=\"pill p-green\">PASS</span>" } else { "<span class=\"pill p-red\">DRIFT</span>" }
+            let reason = c.failure_reason ?? "—"
+            h.push("<tr><td class=\"mono\">$cid_short...</td><td class=\"mono\">$mid_short...</td><td>$st_pill</td><td style=\"color:var(--fg2);font-size:.78rem\">${html_escape(reason)}</td><td style=\"color:var(--fg2);font-size:.75rem\">${html_escape(c.checked_at)}</td></tr>")
+        }
+    }
+    h.push("</tbody></table></div></section></div></body></html>")
+
+    http.Response.text(200u16, h).with_content_type("text/html; charset=utf-8")
+}

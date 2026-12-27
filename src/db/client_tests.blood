@@ -1,0 +1,70 @@
+namespace yaweb.db.client_tests
+
+test "opens SQLite file in WAL mode with foreign_keys and 6 tables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yaweb-db-")?
+        defer { let _ = tmp.close() catch { _ => () } }
+
+        let db_file = std.path.join(std.path.join(tmp.path(), "nested"), "openagentweb.db")
+        let handle = yaweb.db.client.open_database(db_file)?
+        defer yaweb.db.client.close_database(move handle)
+
+        assert std.sys.Fs.exists(db_file)?
+        assert yaweb.db.client.journal_mode(mut handle) == "wal"
+        assert yaweb.db.client.foreign_keys_enabled(mut handle)
+
+        let rows = handle.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        assert rows.len() == 6u64
+    }
+}
+
+test "seeds sample site idempotently and enforces transactional idempotency locks" {
+    provide { std.sys.Host } {
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let s1 = yaweb.db.seed.seed_database(mut handle, "http://127.0.0.1:9999")?
+        let s2 = yaweb.db.seed.seed_database(mut handle, "http://127.0.0.1:9999")?
+        assert s1.manifest_ids.len() == 3u64
+        assert s1.manifest_ids[0] == s2.manifest_ids[0]
+        assert s1.manifest_ids[1] == s2.manifest_ids[1]
+
+        let stats = yaweb.db.queries.get_dashboard_stats(mut handle)
+        assert stats.total_sites == 1i64
+        assert stats.published_manifests == 3i64
+        assert stats.total_routes == 3i64
+
+        let manifest_id = s1.manifest_ids[1]
+        let lock1 = yaweb.db.queries.acquire_idempotency_lock(mut handle, "idem-1", manifest_id, "hash-a", 600i64)?
+        assert lock1 is .Acquired
+
+        // In-progress conflict
+        let in_prog = false
+        let _ = yaweb.db.queries.acquire_idempotency_lock(mut handle, "idem-1", manifest_id, "hash-a", 600i64) catch {
+            e => {
+                in_prog = e.kind == .IdempotencyInProgress
+                .Acquired
+            }
+        }
+        assert in_prog
+
+        yaweb.db.queries.complete_idempotency_key(mut handle, "idem-1", r#"{"ok":true}"#)?
+
+        // Completed replay
+        let replay = yaweb.db.queries.acquire_idempotency_lock(mut handle, "idem-1", manifest_id, "hash-a", 600i64)?
+        match replay {
+            .Completed { response_json } => assert response_json == r#"{"ok":true}"#,
+            .Acquired => assert false,
+        }
+
+        // Payload mismatch conflict
+        let conflict = false
+        let _ = yaweb.db.queries.acquire_idempotency_lock(mut handle, "idem-1", manifest_id, "hash-different", 600i64) catch {
+            e => {
+                conflict = e.kind == .IdempotencyConflict
+                .Acquired
+            }
+        }
+        assert conflict
+    }
+}
