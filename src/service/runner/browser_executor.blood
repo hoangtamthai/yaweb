@@ -141,14 +141,19 @@ pub fn execute_browser_plan(
     verify_rules_json: str,
     default_timeout_ms: u64 = 15000u64,
     browser_override: str = "",
-) -> BrowserExecutionResult needs { std.sys.Fs, std.sys.Process } {
+) -> BrowserExecutionResult needs { std.sys.Fs, std.sys.Process, yaweb.service.monitor.PerfMonitor } {
     let raw_url = if plan.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.runner.browser_executor", "execute_browser_plan", "src/service/runner/browser_executor.blood", "browser")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.runner.browser_executor", "execute_browser_plan", "src/service/runner/browser_executor.blood", "browser", mon_start, mon_ok, raw_url)
+    }
     let target_url = yaweb.service.runner.template.interpolate_url(raw_url, input) catch {
         e => {
             let empty_map: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
             let ver = yaweb.service.runner.verifier.verify_rules(verify_rules_json, .None, std.json.Value.Null, raw_url, empty_map, true)
             return BrowserExecutionResult {
-                ok: false, http_status: .None, final_url: raw_url,
+                ok: false, http_status: .None, final_url: raw_url.clone(),
                 extracted: std.json.object().finish(), snapshot: std.json.object().finish(),
                 verification: ver, error: .Some(e.message),
             }
@@ -224,6 +229,7 @@ pub fn execute_browser_plan(
     )
 
     let ok = verification.verified && step_err is .None
+    mon_ok = ok
     BrowserExecutionResult {
         ok: ok,
         http_status: status_opt,

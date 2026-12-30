@@ -1,0 +1,10 @@
+namespace yaweb.utils.text
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+    }
+    b.to_str() catch { _ => s.clone() }
+}

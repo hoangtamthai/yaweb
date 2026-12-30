@@ -1,0 +1,34 @@
+namespace yaweb.auth_mcp
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_cfg) } {
+        let env = yaweb.utils.env.load_env()
+        let runner_cfg = yaweb.service.runner.action_runner.config_from_env(env)
+        let logger = yaweb.utils.logger.new("AUTHMC", yaweb.utils.logger.parse_level(env.log_level), true)
+
+        let handle = yaweb.db.client.open_database(env.database_path) catch {
+            e => {
+                yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
+                return 1u8
+            }
+        }
+        defer yaweb.db.client.close_database(move handle)
+
+        let mon = yaweb.service.monitor.open_monitor(env.monitor_slow_ms, true)
+        defer yaweb.service.monitor.close_monitor(move mon)
+
+        provide { yaweb.service.monitor.PerfMonitor.Live(mon.share()) } {
+            yaweb.service.mcp.auth_mcp_server.run_stdio_server(mut handle, runner_cfg) catch {
+                e => {
+                    yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
+                    return 1u8
+                }
+            }
+        }
+        0u8
+    }
+}

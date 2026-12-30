@@ -2,6 +2,7 @@ namespace yaweb.server
 
 priv fn serve_loop(
     db_mutex: std.sync.Mutex<yaweb.db.client.DatabaseHandle>,
+    mon: std.sync.Shared<std.sync.Mutex<yaweb.service.monitor.MonitorState>>,
     listener: std.os.Fd,
     opts: http.ServeOptions,
     env: yaweb.utils.env.EnvConfig,
@@ -15,6 +16,7 @@ priv fn serve_loop(
         defer http.WorkerPool.release(move pool)
 
         provide {
+            yaweb.service.monitor.PerfMonitor.Live(mon.share()),
             yaweb.app.YawebApp(db_mutex, env, runner_cfg),
             yaweb.app.YawebWorker(db_mutex, env, runner_cfg),
             http.Exchange.FromApp,
@@ -63,6 +65,9 @@ pub fn main() -> u8 {
         }
         defer yaweb.app.close_mutex_database(move db_mutex)
 
+        let mon = yaweb.service.monitor.open_monitor(env.monitor_slow_ms, true)
+        defer yaweb.service.monitor.close_monitor(move mon)
+
         let port = env.port
         let listener = http.listen_on(http.ANY_ADDR, port) catch {
             e => {
@@ -75,13 +80,15 @@ pub fn main() -> u8 {
         yaweb.utils.logger.log(logger, "yaweb (Blood) running on http://0.0.0.0:$port")
         yaweb.utils.logger.log(logger, "REST API:  http://${env.domain}:$port/api/manifests")
         yaweb.utils.logger.log(logger, "MCP HTTP:  http://${env.domain}:$port/mcp")
+        yaweb.utils.logger.log(logger, "Auth MCP:  http://${env.domain}:$port/mcp/auth")
         yaweb.utils.logger.log(logger, "Dashboard: http://${env.domain}:$port/dashboard?key=${env.debug_key}")
+        yaweb.utils.logger.log(logger, "Monitor:   http://${env.domain}:$port/monitor?key=${env.debug_key} (slow >= ${env.monitor_slow_ms}ms)")
 
         let opts = http.ServeOptions {
             addr: http.ANY_ADDR,
         }
 
-        let res = serve_loop(db_mutex, listener, opts, env, runner_cfg)
+        let res = serve_loop(db_mutex, mon, listener, opts, env, runner_cfg)
         match res {
             .Some(_) => 0u8,
             .None => {

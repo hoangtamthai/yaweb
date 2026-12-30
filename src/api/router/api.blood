@@ -2,6 +2,12 @@ namespace yaweb.api.router.api
 
 pub const ROUTE_SITES_LIST: u32 = 100u32
 pub const ROUTE_SITES_UPSERT: u32 = 101u32
+pub const ROUTE_SITES_OVERVIEW: u32 = 112u32
+pub const ROUTE_SITE_ROUTES_LIST: u32 = 113u32
+pub const ROUTE_SITE_PROBE: u32 = 114u32
+pub const ROUTE_SITE_AUTH_GET: u32 = 115u32
+pub const ROUTE_SITE_AUTH_SET: u32 = 116u32
+pub const ROUTE_SITE_AUTH_REVOKE: u32 = 117u32
 pub const ROUTE_MANIFESTS_LIST: u32 = 102u32
 pub const ROUTE_MANIFESTS_CREATE: u32 = 103u32
 pub const ROUTE_MANIFESTS_GET: u32 = 104u32
@@ -12,10 +18,17 @@ pub const ROUTE_RECEIPTS_LIST: u32 = 108u32
 pub const ROUTE_RECEIPTS_GET: u32 = 109u32
 pub const ROUTE_DRIFT_LIST: u32 = 110u32
 pub const ROUTE_CANARY_RUN: u32 = 111u32
+pub const ROUTE_TRACES_COMPILE: u32 = 118u32
 
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/sites", ROUTE_SITES_LIST)?
     b.add(.Post, "/api/sites", ROUTE_SITES_UPSERT)?
+    b.add(.Get, "/api/sites/overview", ROUTE_SITES_OVERVIEW)?
+    b.add(.Get, "/api/sites/{id}/routes", ROUTE_SITE_ROUTES_LIST)?
+    b.add_with_plan(.Post, "/api/sites/{id}/probe", ROUTE_SITE_PROBE, http.BodyPlan.Worker {})?
+    b.add(.Get, "/api/sites/{id}/auth", ROUTE_SITE_AUTH_GET)?
+    b.add(.Post, "/api/sites/{id}/auth", ROUTE_SITE_AUTH_SET)?
+    b.add(.Post, "/api/sites/{id}/auth/revoke", ROUTE_SITE_AUTH_REVOKE)?
     b.add(.Get, "/api/manifests", ROUTE_MANIFESTS_LIST)?
     b.add(.Post, "/api/manifests", ROUTE_MANIFESTS_CREATE)?
     b.add(.Get, "/api/manifests/{id}", ROUTE_MANIFESTS_GET)?
@@ -26,18 +39,25 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/receipts/{id}", ROUTE_RECEIPTS_GET)?
     b.add(.Get, "/api/drift", ROUTE_DRIFT_LIST)?
     b.add_with_plan(.Post, "/api/canary/run", ROUTE_CANARY_RUN, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/api/traces/compile", ROUTE_TRACES_COMPILE, http.BodyPlan.Worker {})?
 }
 
 pub fn dispatch(
     req: http.Request,
     mut handle: yaweb.db.client.DatabaseHandle,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
     let rid = req.route_id()
     let query = yaweb.api.controller.actions_api.parse_query_map(req.query())
     match rid {
         ROUTE_SITES_LIST => .Some(yaweb.api.controller.actions_api.list_sites_handler(mut handle)),
         ROUTE_SITES_UPSERT => .Some(yaweb.api.controller.actions_api.upsert_site_handler(mut handle, req.body_bytes())),
+        ROUTE_SITES_OVERVIEW => .Some(yaweb.api.controller.actions_api.sites_overview_handler(mut handle)),
+        ROUTE_SITE_ROUTES_LIST => .Some(yaweb.api.controller.actions_api.list_site_routes_handler(mut handle, req.param(0u64) ?? "")),
+        ROUTE_SITE_PROBE => .Some(yaweb.api.controller.actions_api.probe_site_handler(mut handle, runner_cfg, req.param(0u64) ?? "")),
+        ROUTE_SITE_AUTH_GET => .Some(yaweb.api.controller.actions_api.get_site_auth_handler(mut handle, req.param(0u64) ?? "")),
+        ROUTE_SITE_AUTH_SET => .Some(yaweb.api.controller.actions_api.set_site_auth_handler(mut handle, runner_cfg, req.param(0u64) ?? "", req.body_bytes())),
+        ROUTE_SITE_AUTH_REVOKE => .Some(yaweb.api.controller.actions_api.revoke_site_auth_handler(mut handle, req.param(0u64) ?? "", req.body_bytes())),
         ROUTE_MANIFESTS_LIST => .Some(yaweb.api.controller.actions_api.list_manifests_handler(mut handle, query)),
         ROUTE_MANIFESTS_CREATE => .Some(yaweb.api.controller.actions_api.create_manifest_handler(mut handle, req.body_bytes())),
         ROUTE_MANIFESTS_GET => .Some(yaweb.api.controller.actions_api.get_manifest_handler(mut handle, req.param(0u64) ?? "")),
@@ -57,6 +77,12 @@ pub fn dispatch(
         ROUTE_RECEIPTS_GET => .Some(yaweb.api.controller.actions_api.get_receipt_handler(mut handle, req.param(0u64) ?? "")),
         ROUTE_DRIFT_LIST => .Some(yaweb.api.controller.actions_api.list_drift_handler(mut handle, query)),
         ROUTE_CANARY_RUN => .Some(yaweb.api.controller.actions_api.run_canary_handler(mut handle, runner_cfg, req.body_bytes())),
+        ROUTE_TRACES_COMPILE => .Some(yaweb.api.controller.actions_api.compile_trace_handler(
+            mut handle,
+            query,
+            req.header("content-type"),
+            req.body_bytes(),
+        )),
         _ => .None,
     }
 }

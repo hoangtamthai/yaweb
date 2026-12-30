@@ -58,7 +58,12 @@ priv fn build_tool_input_schema_json(m: yaweb.lib.manifest_schema.ActionManifest
 
 pub fn build_catalog_and_signature(
     mut handle: yaweb.db.client.DatabaseHandle,
-) -> (mcp.Catalog, str) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+) -> (mcp.Catalog, str) needs { std.sys.Fs, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.mcp.mcp_server", "build_catalog", "src/service/mcp/mcp_server.blood", "mcp")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.mcp.mcp_server", "build_catalog", "src/service/mcp/mcp_server.blood", "mcp", mon_start, mon_ok, "")
+    }
     let published = yaweb.db.queries.list_published_manifests_with_site(mut handle)?
     let tools: Vec<mcp.Tool> = Vec.with_capacity(published.len())
     let sig_parts: Vec<str> = Vec.with_capacity(published.len())
@@ -68,13 +73,15 @@ pub fn build_catalog_and_signature(
         let s = published[i].site
         let tool_name = "${s.domain}.${m.action_name}"
         let se_str = yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect)
+        let fl_str = yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level)
         let desc_raw = yaweb.lib.manifest_schema.input_schema_description(m)
         let base_desc = if desc_raw.is_empty() {
             "Execute ${m.action_name} on ${s.display_name}"
         } else {
             desc_raw
         }
-        let full_desc = "[$se_str] $base_desc (v${m.version}, drift: ${m.drift_score}%)"
+        let exec_hint = if m.curl_viable && !m.needs_browser { "fast HTTP" } else { "browser" }
+        let full_desc = "[$se_str | $fl_str | $exec_hint] $base_desc (v${m.version}, drift: ${m.drift_score}%)"
 
         let schema_raw = build_tool_input_schema_json(m)
         let schema = mcp.Schema.parse(schema_raw) catch { _ => mcp.Schema.empty_object() }
@@ -89,7 +96,7 @@ pub fn build_catalog_and_signature(
 
         let tool = mcp.Tool.new(move tool_name, move full_desc, move schema).with_annotations(move annotations)
         tools.push(move tool)
-        sig_parts.push("${s.domain}.${m.action_name}@${m.id}:${m.version}:${m.drift_score}")
+        sig_parts.push("${s.domain}.${m.action_name}@${m.id}:${m.version}:${m.drift_score}:$fl_str")
     }
 
     let resources: Vec<mcp.Resource> = [
@@ -105,6 +112,18 @@ pub fn build_catalog_and_signature(
             description: .Some("Most recent 20 signed execution and verification receipts"),
             mime_type: .Some("application/json"),
         },
+        mcp.Resource {
+            uri: "yaweb://auth/requirements",
+            name: "Site Auth & Fetch Level Requirements",
+            description: .Some("Request level (curl/cookie/auth/browser) and credential vault readiness for all indexed sites"),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "yaweb://monitor",
+            name: "Runtime Module Performance Monitor",
+            description: .Some("Live per-module latency (p50/p95/max), slow bottlenecks, and source files to optimize"),
+            mime_type: .Some("application/json"),
+        },
     ]
 
     let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
@@ -115,13 +134,14 @@ pub fn build_catalog_and_signature(
     }
 
     let sig = std.text.join(sig_parts, "|")
+    mon_ok = true
     (move catalog, sig)
 }
 
 pub fn create_session(
     mut handle: yaweb.db.client.DatabaseHandle,
     mut ctx: McpServerContext,
-) -> mcp.Session needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+) -> mcp.Session needs { std.sys.Fs, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
     let (catalog, sig) = build_catalog_and_signature(mut handle)?
     ctx.last_signature = sig
     let cfg = mcp.Session.Config {
@@ -137,7 +157,7 @@ pub fn refresh_session_catalog(
     mut session: mcp.Session,
     mut handle: yaweb.db.client.DatabaseHandle,
     mut ctx: McpServerContext,
-) -> bool needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+) -> bool needs { std.sys.Fs, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
     let (catalog, sig) = build_catalog_and_signature(mut handle)?
     if sig != ctx.last_signature {
         ctx.last_signature = sig
@@ -170,9 +190,14 @@ pub fn handle_event(
     mut handle: yaweb.db.client.DatabaseHandle,
     mut ctx: McpServerContext,
     ev: mcp.Event,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
     match ev {
         .CallTool { call } => {
+            let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.mcp.mcp_server", "call_tool", "src/service/mcp/mcp_server.blood", "mcp")
+            let mon_ok = false
+            defer {
+                let _ = yaweb.service.monitor.PerfMonitor.finish("service.mcp.mcp_server", "call_tool", "src/service/mcp/mcp_server.blood", "mcp", mon_start, mon_ok, call.name)
+            }
             let _ = refresh_session_catalog(mut session, mut handle, mut ctx) catch { _ => false }
             let .Some((domain, action_name)) = split_tool_name(call.name) else {
                 let err_obj = std.json.object()
@@ -219,6 +244,7 @@ pub fn handle_event(
             }
             match exec_res {
                 .Ok(res) => {
+                    mon_ok = res.verified
                     let text = yaweb.service.runner.action_runner.execution_result_to_json(res).encode()
                     let tool_res = if res.verified {
                         mcp.Tool.Result.text(move text)
@@ -232,6 +258,18 @@ pub fn handle_event(
                     err_obj.push("error", std.json.Value.Str { value: yaweb.utils.error.error_name(err.kind) })
                     err_obj.push("statusCode", std.json.Value.from_u64(err.status_code.to_u64()))
                     err_obj.push("message", std.json.Value.Str { value: err.message })
+                    if err.kind == .Auth {
+                        err_obj.push("authRequired", std.json.Value.Bool { value: true })
+                        err_obj.push("authMcpEndpoint", std.json.Value.Str { value: "/mcp/auth" })
+                        err_obj.push("authMcpBinary", std.json.Value.Str { value: "./bin/yaweb-auth-mcp" })
+                        let rec_tools: Vec<std.json.Value> = [
+                            std.json.Value.Str { value: "check_site_auth" },
+                            std.json.Value.Str { value: "get_site_auth" },
+                            std.json.Value.Str { value: "capture_site_auth" },
+                            std.json.Value.Str { value: "set_site_auth" },
+                        ]
+                        err_obj.push("recommendedAuthMcpTools", std.json.Value.List { items: rec_tools.items })
+                    }
                     let _ = session.reply_tool(call.id, mcp.Tool.Result.error(err_obj.finish().encode()))
                 },
             }
@@ -268,6 +306,26 @@ pub fn handle_event(
                     },
                 ]
                 let _ = session.reply_resource_contents(request.id, move contents)
+            } else if request.uri == "yaweb://auth/requirements" {
+                let text = yaweb.service.mcp.auth_mcp_server.build_auth_requirements_resource_json(mut handle).encode()
+                let contents: Vec<mcp.Resource.Contents> = [
+                    mcp.Resource.Contents.Text {
+                        uri: request.uri.clone(),
+                        mime_type: .Some("application/json"),
+                        text: move text,
+                    },
+                ]
+                let _ = session.reply_resource_contents(request.id, move contents)
+            } else if request.uri == "yaweb://monitor" {
+                let text = yaweb.service.monitor.PerfMonitor.snapshot_json("p95", 0u64)
+                let contents: Vec<mcp.Resource.Contents> = [
+                    mcp.Resource.Contents.Text {
+                        uri: request.uri.clone(),
+                        mime_type: .Some("application/json"),
+                        text: move text,
+                    },
+                ]
+                let _ = session.reply_resource_contents(request.id, move contents)
             } else {
                 let _ = session.reply_error(request.id, jsonrpc.RpcError.invalid_params("Unknown resource URI: ${request.uri}"))
             }
@@ -280,7 +338,7 @@ pub fn handle_event(
 pub fn run_stdio_server(
     mut handle: yaweb.db.client.DatabaseHandle,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
     let logger = yaweb.utils.logger.new("MCP", .Info, true)
     let ctx = new_context(runner_cfg, "mcp-agent")
     let session = create_session(mut handle, mut ctx)?
@@ -312,11 +370,20 @@ pub fn handle_http_jsonrpc(
     mut handle: yaweb.db.client.DatabaseHandle,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
     body_bytes: [u8],
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
     let ctx = new_context(runner_cfg, "mcp-http-agent")
     let session = create_session(mut handle, mut ctx)?
 
-    // Support both handshake-style direct tool calls and modern MCP frames over HTTP
+    // Support both explicit initialize handshakes and stateless direct HTTP MCP calls (tools/list, tools/call, resources/read)
+    let parsed = std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.Value.Null }
+    let method = if parsed.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method != "initialize" {
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"http-client","version":"1.0"}}}"#).view_of())
+        let _ = session.take_outbound()
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).view_of())
+        let _ = session.take_outbound()
+    }
+
     if session.feed(body_bytes) is .Some(ev) {
         handle_event(mut session, mut handle, mut ctx, ev)
     }

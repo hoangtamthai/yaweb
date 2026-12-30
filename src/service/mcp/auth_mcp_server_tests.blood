@@ -1,0 +1,259 @@
+namespace yaweb.service.mcp.auth_mcp_server_tests
+
+test "Auth MCP checks requirements, stores encrypted cookie & bearer token, serves get_site_auth, and injects into fast HTTP ActionRunner" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), yaweb.service.monitor.PerfMonitor.Noop } {
+        http.ClientStubCtrl.on_get("/demo/account/profile", 200u16, r#"{"ok":true,"authMethod":"cookie","profile":{"name":"Ada"}}"#)
+        http.ClientStubCtrl.on_get("/demo/admin/orders", 200u16, r#"{"ok":true,"authMethod":"bearer","orders":[]}"#)
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let site = yaweb.db.queries.upsert_site(mut handle, "secure.test", "Secure Test")?
+        let _ = yaweb.db.queries.upsert_route_template_profile(
+            mut handle, site.id, "/demo/account/profile", "http://secure.test/demo/account/profile", "GET",
+            yaweb.lib.manifest_schema.RequestProfile {
+                fetch_level: .HttpCookie,
+                needs_browser: false,
+                needs_cookie: true,
+                needs_authorization: false,
+                auth_header_name: Option.Some("Cookie"),
+                auth_scheme: Option.Some("Cookie"),
+                cookie_names_json: r#"["yaweb_session"]"#,
+                curl_viable: true,
+                preferred_executor: "http",
+            },
+        )?
+
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "get_profile",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: true,
+            fetch_level: .HttpCookie,
+            needs_browser: false,
+            needs_cookie: true,
+            needs_authorization: false,
+            auth_header_name: Option.Some("Cookie"),
+            auth_scheme: Option.Some("Cookie"),
+            cookie_names_json: r#"["yaweb_session"]"#,
+            curl_viable: true,
+            preferred_executor: "http",
+            status: .Published,
+            input_schema_json: r#"{"type":"object","properties":{}}"#,
+            execution_plan_json: r#"{"kind":"http","method":"GET","url":"http://secure.test/demo/account/profile"}"#,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.ok","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            action_name: "list_orders",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: true,
+            fetch_level: .HttpAuth,
+            needs_browser: false,
+            needs_cookie: false,
+            needs_authorization: true,
+            auth_header_name: Option.Some("Authorization"),
+            auth_scheme: Option.Some("Bearer"),
+            cookie_names_json: "[]",
+            curl_viable: true,
+            preferred_executor: "http",
+            status: .Published,
+            input_schema_json: r#"{"type":"object","properties":{}}"#,
+            execution_plan_json: r#"{"kind":"http","method":"GET","url":"http://secure.test/demo/admin/orders"}"#,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.ok","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+
+        let cfg = yaweb.service.runner.action_runner.RunnerConfig {
+            approval_token: "approve-123",
+            signing_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        }
+
+        // 1. Running cookie-gated action BEFORE storing cookie fails with ErrorKind.Auth pointing to /mcp/auth
+        let got_auth_err = false
+        let _ = try {
+            let _ = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+                domain: "secure.test",
+                action_name: "get_profile",
+            })?
+        } catch {
+            yaweb.utils.error.YawebError { kind, message, .. } => {
+                got_auth_err = kind == .Auth && message.contains("/mcp/auth")
+            }
+        }
+        assert got_auth_err
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // 2. Auth MCP session: tools/list lists all 6 auth tools
+        let ctx = yaweb.service.mcp.auth_mcp_server.new_context(cfg)
+        let session = yaweb.service.mcp.auth_mcp_server.create_session()?
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#).view_of())
+        let _ = session.take_outbound()
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).view_of())
+
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).view_of())
+        let list_txt = session.take_outbound()[0].bytes.to_str()?
+        assert list_txt.contains("check_site_auth")
+        assert list_txt.contains("get_site_auth")
+        assert list_txt.contains("capture_site_auth")
+        assert list_txt.contains("set_site_auth")
+        assert list_txt.contains("revoke_site_auth")
+        assert list_txt.contains("list_auth_requirements")
+
+        // 3. check_site_auth reports missing cookie & authorization
+        let call_check = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_site_auth","arguments":{"domain":"secure.test"}}}"#
+        if session.feed(std.bytes.of_str(call_check).view_of()) is .Some(ev) {
+            yaweb.service.mcp.auth_mcp_server.handle_event(mut session, mut handle, ctx, ev)
+        }
+        let check_txt = session.take_outbound()[0].bytes.to_str()?
+        assert check_txt.contains("authSatisfied") && check_txt.contains("cookie")
+
+        // 4. Store encrypted cookie & bearer token via set_site_auth
+        let call_set_cookie = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_site_auth","arguments":{"domain":"secure.test","credential_type":"cookie","value":"yaweb_session=secret_sess_99; theme=dark"}}}"#
+        if session.feed(std.bytes.of_str(call_set_cookie).view_of()) is .Some(ev) {
+            yaweb.service.mcp.auth_mcp_server.handle_event(mut session, mut handle, ctx, ev)
+        }
+        let set_c_txt = session.take_outbound()[0].bytes.to_str()?
+        assert set_c_txt.contains("stored") && set_c_txt.contains("yaweb_session")
+        assert !set_c_txt.contains("secret_sess_99")
+
+        let call_set_auth = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"set_site_auth","arguments":{"domain":"secure.test","credential_type":"authorization","value":"tok_live_42","auth_scheme":"Bearer"}}}"#
+        if session.feed(std.bytes.of_str(call_set_auth).view_of()) is .Some(ev) {
+            yaweb.service.mcp.auth_mcp_server.handle_event(mut session, mut handle, ctx, ev)
+        }
+        let _ = session.take_outbound()
+
+        // 5. get_site_auth returns decrypted Cookie + Authorization headers for curl/HTTP
+        let call_get = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_site_auth","arguments":{"domain":"secure.test"}}}"#
+        if session.feed(std.bytes.of_str(call_get).view_of()) is .Some(ev) {
+            yaweb.service.mcp.auth_mcp_server.handle_event(mut session, mut handle, ctx, ev)
+        }
+        let get_txt = session.take_outbound()[0].bytes.to_str()?
+        assert get_txt.contains("yaweb_session=secret_sess_99")
+        assert get_txt.contains("Bearer tok_live_42")
+
+        // 6. Now ActionRunner executes BOTH routes over fast HTTP injecting the decrypted headers!
+        let r_cookie = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+            domain: "secure.test",
+            action_name: "get_profile",
+        })?
+        assert r_cookie.verified
+        assert r_cookie.execution_mode == "api"
+        assert r_cookie.fetch_level == "http_cookie"
+
+        let r_auth = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+            domain: "secure.test",
+            action_name: "list_orders",
+        })?
+        assert r_auth.verified
+        assert r_auth.execution_mode == "api"
+        assert r_auth.fetch_level == "http_auth"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].headers.get("Cookie") == .Some("yaweb_session=secret_sess_99; theme=dark")
+        assert sent[1].headers.get("Authorization") == .Some("Bearer tok_live_42")
+
+        // 7. Revoke credentials via revoke_site_auth -> subsequent execution blocked again
+        let call_rev = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"revoke_site_auth","arguments":{"domain":"secure.test","credential_type":"cookie"}}}"#
+        if session.feed(std.bytes.of_str(call_rev).view_of()) is .Some(ev) {
+            yaweb.service.mcp.auth_mcp_server.handle_event(mut session, mut handle, ctx, ev)
+        }
+        let _ = session.take_outbound()
+
+        let blocked_after_revoke = false
+        let _ = try {
+            let _ = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+                domain: "secure.test",
+                action_name: "get_profile",
+            })?
+        } catch {
+            yaweb.utils.error.YawebError { kind, .. } => { blocked_after_revoke = kind == .Auth }
+        }
+        assert blocked_after_revoke
+
+        // 8. Stateless HTTP JSON-RPC works for direct tools/list and check_site_auth without prior initialize
+        let http_list = yaweb.service.mcp.auth_mcp_server.handle_http_jsonrpc(
+            mut handle,
+            cfg,
+            std.bytes.of_str(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#).view_of(),
+        )?
+        assert http_list.contains("check_site_auth") && http_list.contains("get_site_auth")
+    }
+}
+
+test "fast-path HTTP prober classifies public JSON, cookie 401, Bearer 401, SPA shell, and anti-bot 403" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), yaweb.service.monitor.PerfMonitor.Noop } {
+        http.ClientStubCtrl.on_get("/public", 200u16, r#"{"ok":true}"#)
+
+        let cookie_hdrs = http.ClientHeaders.new()
+        cookie_hdrs.set("Content-Type", "application/json") ?? ()
+        cookie_hdrs.set("Set-Cookie", "yaweb_session=abc; Path=/") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get, http.StubMatch.Exact { path: "/cookie-only" }, 401u16, move cookie_hdrs,
+            std.bytes.of_str(r#"{"error":"Missing session cookie"}"#),
+        ))
+
+        let bearer_hdrs = http.ClientHeaders.new()
+        bearer_hdrs.set("Content-Type", "application/json") ?? ()
+        bearer_hdrs.set("WWW-Authenticate", "Bearer realm=\"api\"") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get, http.StubMatch.Exact { path: "/bearer-only" }, 401u16, move bearer_hdrs,
+            std.bytes.of_str(r#"{"error":"Unauthorized"}"#),
+        ))
+
+        let spa_hdrs = http.ClientHeaders.new()
+        spa_hdrs.set("Content-Type", "text/html; charset=utf-8") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get, http.StubMatch.Exact { path: "/spa" }, 200u16, move spa_hdrs,
+            std.bytes.of_str(r#"<!DOCTYPE html><html data-yaweb-spa="true"><body><div id="app">Loading...</div><script src="/app.js"></script></body></html>"#),
+        ))
+
+        let bot_hdrs = http.ClientHeaders.new()
+        bot_hdrs.set("Content-Type", "text/html") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get, http.StubMatch.Exact { path: "/protected" }, 403u16, move bot_hdrs,
+            std.bytes.of_str("<html><title>Just a moment...</title><body>Checking your browser before accessing...</body></html>"),
+        ))
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let site = yaweb.db.queries.upsert_site(mut handle, "probe.test", "Probe Test")?
+        let _ = yaweb.db.queries.upsert_route_template_profile(mut handle, site.id, "/public", "http://probe.test/public")?
+        let _ = yaweb.db.queries.upsert_route_template_profile(mut handle, site.id, "/cookie-only", "http://probe.test/cookie-only")?
+        let _ = yaweb.db.queries.upsert_route_template_profile(mut handle, site.id, "/bearer-only", "http://probe.test/bearer-only")?
+        let _ = yaweb.db.queries.upsert_route_template_profile(mut handle, site.id, "/spa", "http://probe.test/spa")?
+        let _ = yaweb.db.queries.upsert_route_template_profile(mut handle, site.id, "/protected", "http://probe.test/protected")?
+
+        let summary = yaweb.service.indexer.prober.probe_site(mut handle, site.id, "test-key", 5000u64)?
+        assert summary.total_routes == 5u64
+        assert summary.curl_viable_count == 3u64
+        assert summary.browser_required_count == 2u64
+        assert summary.auth_required_count == 2u64
+
+        let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, site.id)?
+        for i in 0..routes.len() {
+            let r = routes[i]
+            if r.pattern == "/public" {
+                assert r.fetch_level == .HttpPublic && r.curl_viable && !r.needs_browser
+            } else if r.pattern == "/cookie-only" {
+                assert r.fetch_level == .HttpCookie && r.needs_cookie && r.curl_viable && r.cookie_names_json.contains("yaweb_session")
+            } else if r.pattern == "/bearer-only" {
+                assert r.fetch_level == .HttpAuth && r.needs_authorization && r.auth_scheme == .Some("Bearer") && r.curl_viable
+            } else if r.pattern == "/spa" {
+                assert r.fetch_level == .BrowserPublic && r.needs_browser && !r.curl_viable && r.browser_reason == .Some("spa_js_render")
+            } else if r.pattern == "/protected" {
+                assert r.fetch_level == .BrowserPublic && r.needs_browser && !r.curl_viable && r.browser_reason == .Some("anti_bot_challenge")
+            }
+        }
+    }
+}

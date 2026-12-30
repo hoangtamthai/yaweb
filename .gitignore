@@ -1,6 +1,7 @@
 # Build output
 bin/
 .blood/
+extension/dist/
 
 # Environment files
 .env

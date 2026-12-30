@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="yaweb">
+  <rect x="0" y="0" width="512" height="512" fill="#393939" />
+
+  <!-- Top-left cream L-bracket -->
+  <path d="M 66 66 H 190 V 96 H 96 V 190 H 66 Z" fill="#fff1e3" />
+
+  <!-- Bottom-right cream L-bracket -->
+  <path d="M 446 446 H 322 V 416 H 416 V 322 H 446 Z" fill="#fff1e3" />
+
+  <!-- Horizontal equator -->
+  <line
+    x1="150"
+    y1="256"
+    x2="362"
+    y2="256"
+    stroke="#fff1e3"
+    stroke-width="26"
+    stroke-linecap="round"
+  />
+
+  <!-- Vertical meridian (left + lower-right, leaving top-right open for action arrow) -->
+  <path
+    d="M 256 150 A 52 106 0 1 0 308 256"
+    fill="none"
+    stroke="#fff1e3"
+    stroke-width="26"
+    stroke-linecap="round"
+  />
+
+  <!-- Outer 3/4 globe arc centered at (256, 256), r=106, from 0 deg clockwise to -90 deg -->
+  <path
+    d="M 362 256 A 106 106 0 1 1 256 150"
+    fill="none"
+    stroke="#fff1e3"
+    stroke-width="26"
+    stroke-linecap="round"
+  />
+
+  <!-- Top-right rose-pink action arrow -->
+  <path
+    d="M 294 218 L 362 150 M 308 150 H 362 V 204"
+    fill="none"
+    stroke="#e67c99"
+    stroke-width="28"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

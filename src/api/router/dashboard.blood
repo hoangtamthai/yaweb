@@ -25,7 +25,7 @@ pub fn render_dashboard(
     env: yaweb.utils.env.EnvConfig,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
     query: Map<str, str>,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
     let user_key = query.lookup("key") ?? ""
     if user_key != env.debug_key {
         return http.Response.text(403u16, "Unauthorized")
@@ -66,9 +66,14 @@ pub fn render_dashboard(
     let canary_pass = stats.total_drift_checks - stats.failed_drift_checks
 
     let h = ""
-    h.push(r#"<!DOCTYPE html>
+    h.push(r##"<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#393939">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>yaweb dashboard</title>
 <style>
 :root { --bg:#393939; --bg2:#2a2a2a; --fg:#fff1e3; --fg2:#fff1e380; --border:#fff1e340; --accent:#e67c99; --blue:#007aff; }
@@ -115,10 +120,10 @@ tbody tr:hover td { background:#e67c9914; }
 .p-red { background:#ef444430; color:#f87171; }
 </style></head><body><div class="wrap">
 <div class="hero"><div class="hero-box"><div class="sq sq-tl"></div><h1>yaweb dashboard</h1><div class="sq sq-br"></div></div></div>
-"#)
+"##)
 
     // Stats section
-    h.push("<section><div class=\"sec-head\"><div><h2>Action Index Stats</h2><div class=\"sub\">Pure-Blood native binary · bsqlite WAL store · blood-browser</div></div></div><div class=\"badges\">")
+    h.push("<section><div class=\"sec-head\"><div><h2>Action Index Stats</h2><div class=\"sub\">Pure-Blood native binary · bsqlite WAL store · blood-browser</div></div><a class=\"btn\" href=\"/monitor?key=${html_escape(user_key)}\">Live Module Monitor</a></div><div class=\"badges\">")
     h.push(metric_badge("SQLite Mode", mode_raw, "neutral"))
     h.push(metric_badge("Verified Receipts", verify_rate, if stats.failed_receipts == 0i64 { "success" } else { "fail" }))
     h.push(metric_badge("Canary Pass", "${canary_pass}", "success"))
@@ -131,12 +136,45 @@ tbody tr:hover td { background:#e67c9914; }
     h.push(stat_card("Receipts", "${stats.total_receipts}"))
     h.push("</div></section>")
 
+    // Live Module Latency Summary (slowest modules first)
+    let mon_snap = std.json.Value.parse(yaweb.service.monitor.PerfMonitor.snapshot_json("p95", 0u64)) catch { _ => std.json.object().finish() }
+    let mon_sum = mon_snap.get("summary") catch { _ => std.json.object().finish() }
+    let mon_health = if mon_sum.get_view("health") is .Some(v) { v.as_str() ?? "healthy" } else { "healthy" }
+    let mon_slow_cnt = if mon_sum.get_view("slowModules") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+    let mon_thresh = if mon_sum.get_view("slowThresholdMs") is .Some(v) { v.as_u64() ?? env.monitor_slow_ms } else { env.monitor_slow_ms }
+    h.push("<section><div class=\"sec-head\"><div><h2>Runtime Module Latency (Slowest First)</h2><div class=\"sub\">Live profiling across routes, DB mutex wait, SQLite queries, runner, browser, MCP &amp; indexer (slow &ge; ${mon_thresh}ms)</div></div>")
+    h.push("<a class=\"btn\" href=\"/monitor?key=${html_escape(user_key)}\">Open Live Monitor &rarr;</a></div>")
+    h.push("<div class=\"badges\">")
+    h.push(metric_badge("App Health", mon_health, if mon_health == "healthy" { "success" } else { "fail" }))
+    h.push(metric_badge("Slow Modules", "$mon_slow_cnt", if mon_slow_cnt == 0u64 { "success" } else { "fail" }))
+    h.push("</div><div class=\"table-wrap\"><table><thead><tr><th>Module</th><th>Source File</th><th>Status</th><th>Calls</th><th>P50</th><th>P95</th><th>Max</th><th>Share</th></tr></thead><tbody>")
+    let mon_mods = mon_snap.get("modules") catch { _ => std.json.Value.Null }
+    if !mon_mods.is_array() || mon_mods.len() == 0u64 {
+        h.push("<tr><td colspan=\"8\" style=\"text-align:center;color:var(--fg2)\">No module spans recorded yet — refresh after traffic</td></tr>")
+    } else {
+        let show_n = if mon_mods.len() < 8u64 { mon_mods.len() } else { 8u64 }
+        for mi in 0..show_n {
+            let mm = mon_mods.at(mi) catch { _ => std.json.Value.Null }
+            let m_name = if mm.get_view("module") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let m_file = if mm.get_view("sourceFile") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let m_st = if mm.get_view("status") is .Some(v) { v.as_str() ?? "ok" } else { "ok" }
+            let m_calls = if mm.get_view("calls") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+            let m_p50 = if mm.get_view("p50Ms") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            let m_p95 = if mm.get_view("p95Ms") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            let m_max = if mm.get_view("maxMs") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            let m_share = if mm.get_view("sharePct") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            let st_cls = if m_st == "ok" { "pill p-green" } else if m_st == "warn" { "pill p-yellow" } else { "pill p-red" }
+            h.push("<tr><td class=\"mono accent\">${html_escape(m_name)}</td><td class=\"mono\">${html_escape(m_file)}</td><td><span class=\"$st_cls\">${html_escape(m_st)}</span></td><td class=\"mono\">$m_calls</td><td class=\"mono\">${m_p50}ms</td><td class=\"mono\">${m_p95}ms</td><td class=\"mono\">${m_max}ms</td><td class=\"mono\">${m_share}%</td></tr>")
+        }
+    }
+    h.push("</tbody></table></div></section>")
+
     // Manifests table
     h.push("<section><div class=\"sec-head\"><div><h2>Action Manifests</h2><div class=\"sub\">Versioned contracts and rolling drift telemetry</div></div>")
     h.push("<a class=\"btn\" href=\"/dashboard?key=${html_escape(user_key)}&canary=true\">Run Canary Checks</a></div>")
-    h.push("<div class=\"table-wrap\"><table><thead><tr><th>Tool Name</th><th>Ver</th><th>Side Effect</th><th>Mode</th><th>Status</th><th>Drift Score</th><th>Action</th></tr></thead><tbody>")
+    h.push("<div class=\"table-wrap\"><table><thead><tr><th>Tool Name</th><th>Ver</th><th>Side Effect</th><th>Fetch Level</th><th>Mode</th><th>Status</th><th>Drift Score</th><th>Action</th></tr></thead><tbody>")
     if manifests.is_empty() {
-        h.push("<tr><td colspan=\"7\" style=\"text-align:center;color:var(--fg2)\">No manifests indexed yet</td></tr>")
+        h.push("<tr><td colspan=\"8\" style=\"text-align:center;color:var(--fg2)\">No manifests indexed yet</td></tr>")
     } else {
         for i in 0..manifests.len() {
             let s = manifests[i].site
@@ -147,6 +185,14 @@ tbody tr:hover td { background:#e67c9914; }
                 .WriteReversible => "pill p-yellow",
                 .WriteIrreversible => "pill p-red",
             }
+            let fl = yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level)
+            let fl_cls = match m.fetch_level {
+                .HttpPublic => "pill p-green",
+                .HttpCookie => "pill p-yellow",
+                .HttpAuth => "pill p-yellow",
+                .BrowserPublic => "pill p-red",
+                .BrowserAuth => "pill p-red",
+            }
             let bar_color = if m.drift_score > 80.0 { "#ef4444" } else if m.drift_score > 40.0 { "#eab308" } else { "#22c55e" }
             let kind = yaweb.lib.manifest_schema.execution_plan_kind(m)
             let st = yaweb.lib.manifest_schema.manifest_status_to_str(m.status)
@@ -155,7 +201,7 @@ tbody tr:hover td { background:#e67c9914; }
             } else {
                 "<span style=\"color:var(--fg2);font-size:.75rem\">Active</span>"
             }
-            h.push("<tr><td class=\"mono accent\">${html_escape(s.domain)}.${html_escape(m.action_name)}</td><td>v${m.version}</td><td><span class=\"$se_cls\">$se</span></td><td class=\"mono\">$kind</td><td style=\"text-transform:uppercase;font-size:.75rem;font-weight:600\">$st</td><td><span class=\"bar-bg\"><span class=\"bar-fill\" style=\"display:block;width:${m.drift_score}%;background:$bar_color\"></span></span><span class=\"mono\">${m.drift_score}%</span></td><td>$act_cell</td></tr>")
+            h.push("<tr><td class=\"mono accent\">${html_escape(s.domain)}.${html_escape(m.action_name)}</td><td>v${m.version}</td><td><span class=\"$se_cls\">$se</span></td><td><span class=\"$fl_cls\">$fl</span></td><td class=\"mono\">$kind</td><td style=\"text-transform:uppercase;font-size:.75rem;font-weight:600\">$st</td><td><span class=\"bar-bg\"><span class=\"bar-fill\" style=\"display:block;width:${m.drift_score}%;background:$bar_color\"></span></span><span class=\"mono\">${m.drift_score}%</span></td><td>$act_cell</td></tr>")
         }
     }
     h.push("</tbody></table></div></section>")

@@ -1,0 +1,111 @@
+namespace yaweb.service.monitor.monitor_tests
+
+test "tracks module durations, percentiles, slow bottlenecks, reset, and live threshold updates" {
+    provide { std.sys.Host } {
+        let mon = yaweb.service.monitor.open_monitor(50u64, false)
+        defer yaweb.service.monitor.close_monitor(move mon)
+
+        provide { yaweb.service.monitor.PerfMonitor.Live(mon.share()) } {
+            yaweb.service.monitor.PerfMonitor.record_http_request()
+            yaweb.service.monitor.PerfMonitor.record_http_request()
+
+            // Fast module: 5ms, 8ms, 10ms
+            yaweb.service.monitor.PerfMonitor.record_span("db.queries", "list_sites", "src/db/queries.blood", "db", 5_000_000u64, true, "")
+            yaweb.service.monitor.PerfMonitor.record_span("db.queries", "list_sites", "src/db/queries.blood", "db", 8_000_000u64, true, "")
+            yaweb.service.monitor.PerfMonitor.record_span("db.queries", "list_sites", "src/db/queries.blood", "db", 10_000_000u64, true, "")
+
+            // Slow module: 120ms, 180ms, 260ms (critical >= 5x 50ms = 250ms)
+            yaweb.service.monitor.PerfMonitor.record_span("service.runner.browser_executor", "execute_browser_plan", "src/service/runner/browser_executor.blood", "browser", 120_000_000u64, true, "demo.spa")
+            yaweb.service.monitor.PerfMonitor.record_span("service.runner.browser_executor", "execute_browser_plan", "src/service/runner/browser_executor.blood", "browser", 180_000_000u64, true, "demo.spa")
+            yaweb.service.monitor.PerfMonitor.record_span("service.runner.browser_executor", "execute_browser_plan", "src/service/runner/browser_executor.blood", "browser", 260_000_000u64, false, "timeout")
+
+            // Enter + finish span verifies in-flight accounting
+            let t0 = yaweb.service.monitor.PerfMonitor.enter("api.health", "GET /health", "src/app.blood", "http_route")
+            let _ = yaweb.service.monitor.PerfMonitor.finish("api.health", "GET /health", "src/app.blood", "http_route", t0, true, "")
+
+            let snap_raw = yaweb.service.monitor.PerfMonitor.snapshot_json("p95", 0u64)
+            let snap = std.json.Value.parse(snap_raw)?
+            assert snap.get("enabled")?.as_bool() == .Some(true)
+
+            let sum = snap.get("summary")?
+            assert sum.get("health")?.as_str() == .Some("bottlenecked")
+            assert sum.get("trackedModules")?.as_u64() == .Some(3u64)
+            assert sum.get("slowModules")?.as_u64() == .Some(1u64)
+            assert sum.get("criticalModules")?.as_u64() == .Some(1u64)
+            assert sum.get("totalRequests")?.as_u64() == .Some(2u64)
+            assert sum.get("inFlight")?.as_i64() == .Some(0i64)
+            assert sum.get("slowestModule")?.as_str() == .Some("service.runner.browser_executor")
+            assert sum.get("slowestSourceFile")?.as_str() == .Some("src/service/runner/browser_executor.blood")
+
+            // Modules sorted slowest first
+            let mods = snap.get("modules")?
+            assert mods.len() == 3u64
+            let top = mods.at(0u64)?
+            assert top.get("module")?.as_str() == .Some("service.runner.browser_executor")
+            assert top.get("status")?.as_str() == .Some("critical")
+            assert top.get("calls")?.as_u64() == .Some(3u64)
+            assert top.get("errors")?.as_u64() == .Some(1u64)
+            assert top.get("slowCalls")?.as_u64() == .Some(3u64)
+            assert top.get("p95Ms")?.as_f64() == .Some(260.0)
+
+            // Slow events captured newest first
+            let evs = snap.get("slowEvents")?
+            assert evs.len() == 3u64
+            assert evs.at(0u64)?.get("detail")?.as_str() == .Some("timeout")
+
+            // Raising threshold live downgrades status from bottlenecked -> healthy
+            let updated_t = yaweb.service.monitor.PerfMonitor.set_slow_threshold_ms(1000u64)
+            assert updated_t == 1000u64
+            let snap2 = std.json.Value.parse(yaweb.service.monitor.PerfMonitor.snapshot_json("p95", 0u64))?
+            assert snap2.get("summary")?.get("slowThresholdMs")?.as_u64() == .Some(1000u64)
+
+            // Reset clears all tracked modules and slow events
+            yaweb.service.monitor.PerfMonitor.reset()
+            let snap3 = std.json.Value.parse(yaweb.service.monitor.PerfMonitor.snapshot_json("p95", 0u64))?
+            assert snap3.get("summary")?.get("trackedModules")?.as_u64() == .Some(0u64)
+            assert snap3.get("slowEvents")?.len() == 0u64
+        }
+    }
+}
+
+test "live monitor captures end-to-end action_runner, http_executor, verifier, and db.queries spans automatically" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/demo/items/42", 200u16, r#"{"ok":true,"item":{"id":"42"}}"#)
+
+        let mon = yaweb.service.monitor.open_monitor(100u64, false)
+        defer yaweb.service.monitor.close_monitor(move mon)
+
+        provide { yaweb.service.monitor.PerfMonitor.Live(mon.share()) } {
+            let handle = yaweb.db.client.open_database(":memory:")?
+            defer yaweb.db.client.close_database(move handle)
+
+            let _ = yaweb.db.seed.seed_database(mut handle, "http://demo.local")?
+            let cfg = yaweb.service.runner.action_runner.RunnerConfig {
+                approval_token: "tok",
+                signing_secret: "sec",
+            }
+            let res = yaweb.service.runner.action_runner.execute_action(mut handle, cfg, yaweb.service.runner.action_runner.ExecuteActionRequest {
+                domain: "demo.yaweb.local",
+                action_name: "get_item",
+                input: std.json.Value.parse(r#"{"id":"42"}"#)?,
+                actor_id: "monitor-test",
+            })?
+            assert res.verified
+
+            let snap = std.json.Value.parse(yaweb.service.monitor.PerfMonitor.snapshot_json("p95", 0u64))?
+            let mods = snap.get("modules")?
+            let saw_runner = false
+            let saw_http = false
+            let saw_verifier = false
+            let saw_db = false
+            for i in 0..mods.len() {
+                let name = mods.at(i)?.get("module")?.as_str() ?? ""
+                if name == "service.runner.action_runner" { saw_runner = true }
+                if name == "service.runner.http_executor" { saw_http = true }
+                if name == "service.runner.verifier" { saw_verifier = true }
+                if name == "db.queries" { saw_db = true }
+            }
+            assert saw_runner && saw_http && saw_verifier && saw_db
+        }
+    }
+}

@@ -31,12 +31,29 @@ pub fn parse_query_map(query_bytes: [u8]) -> Map<str, str> {
     m
 }
 
-pub fn list_sites_handler(mut handle: yaweb.db.client.DatabaseHandle) -> http.Response needs { std.sys.Fs } {
+pub fn list_sites_handler(mut handle: yaweb.db.client.DatabaseHandle) -> http.Response needs { std.sys.Fs, std.sys.Clock, yaweb.service.monitor.PerfMonitor } {
     let sites = yaweb.db.queries.list_sites(mut handle) catch { e => return error_json_response(e) }
     let items: Vec<std.json.Value> = Vec.with_capacity(sites.len())
     for i in 0..sites.len() {
         let s = sites[i]
         let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let manifests = yaweb.db.queries.list_manifests_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let auth_st = yaweb.db.queries.get_site_auth_status(mut handle, s.id) catch {
+            _ => yaweb.db.queries.SiteAuthStatus {
+                has_active_cookie: false,
+                has_active_authorization: false,
+                has_active_api_key: false,
+                credentials: Vec.new(),
+            }
+        }
+        let curl_routes: u64 = 0u64
+        let browser_routes: u64 = 0u64
+        let auth_routes: u64 = 0u64
+        for ri in 0..routes.len() {
+            if routes[ri].curl_viable && !routes[ri].needs_browser { curl_routes += 1u64 }
+            if routes[ri].needs_browser { browser_routes += 1u64 }
+            if routes[ri].needs_cookie || routes[ri].needs_authorization { auth_routes += 1u64 }
+        }
         let o = std.json.object()
         o.push("id", std.json.Value.Str { value: s.id.clone() })
         o.push("domain", std.json.Value.Str { value: s.domain.clone() })
@@ -44,10 +61,491 @@ pub fn list_sites_handler(mut handle: yaweb.db.client.DatabaseHandle) -> http.Re
         o.push("authType", std.json.Value.Str { value: s.auth_type.clone() })
         o.push("status", std.json.Value.Str { value: s.status.clone() })
         o.push("routeCount", std.json.Value.from_u64(routes.len()))
+        o.push("actionCount", std.json.Value.from_u64(manifests.len()))
+        o.push("curlViableRoutes", std.json.Value.from_u64(curl_routes))
+        o.push("browserRoutes", std.json.Value.from_u64(browser_routes))
+        o.push("authRoutes", std.json.Value.from_u64(auth_routes))
+        o.push("hasActiveCookie", std.json.Value.Bool { value: auth_st.has_active_cookie })
+        o.push("hasActiveAuthorization", std.json.Value.Bool { value: auth_st.has_active_authorization || auth_st.has_active_api_key })
         items.push(o.finish())
     }
     let root = std.json.object()
     root.push("sites", std.json.Value.List { items: items.items })
+    json_response(200u16, root.finish())
+}
+
+priv fn extract_plan_method_and_url(plan_json: str) -> (str, str, str) {
+    let p = std.json.Value.parse(plan_json) catch { _ => return ("GET", "", "/") }
+    let kind = if p.get_view("kind") is .Some(k) { k.as_str() ?? "http" } else { "http" }
+    let method = if kind == "http" {
+        if p.get_view("method") is .Some(m) { m.as_str() ?? "GET" } else { "GET" }
+    } else {
+        "BROWSER"
+    }
+    let raw_url = if p.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+    let (_, _, pathname, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(raw_url)
+    let pat = yaweb.service.indexer.route_clusterer.parameterize_path(pathname).pattern
+    (method, raw_url, pat)
+}
+
+priv fn build_level_counts_json(l1: u64, l2: u64, l3: u64, l4: u64, l5: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("http_public", std.json.Value.from_u64(l1))
+    o.push("http_cookie", std.json.Value.from_u64(l2))
+    o.push("http_auth", std.json.Value.from_u64(l3))
+    o.push("browser_public", std.json.Value.from_u64(l4))
+    o.push("browser_auth", std.json.Value.from_u64(l5))
+    o.finish()
+}
+
+pub fn sites_overview_handler(mut handle: yaweb.db.client.DatabaseHandle) -> http.Response needs { std.sys.Fs, std.sys.Clock, yaweb.service.monitor.PerfMonitor } {
+    let sites = yaweb.db.queries.list_sites(mut handle) catch { e => return error_json_response(e) }
+    let site_vals: Vec<std.json.Value> = Vec.with_capacity(sites.len())
+
+    let g_routes: u64 = 0u64
+    let g_actions: u64 = 0u64
+    let g_curl: u64 = 0u64
+    let g_browser: u64 = 0u64
+    let g_auth: u64 = 0u64
+    let g_l1: u64 = 0u64
+    let g_l2: u64 = 0u64
+    let g_l3: u64 = 0u64
+    let g_l4: u64 = 0u64
+    let g_l5: u64 = 0u64
+
+    for si in 0..sites.len() {
+        let s = sites[si]
+        let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let manifests = yaweb.db.queries.list_manifests_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let auth_st = yaweb.db.queries.get_site_auth_status(mut handle, s.id) catch {
+            _ => yaweb.db.queries.SiteAuthStatus {
+                has_active_cookie: false,
+                has_active_authorization: false,
+                has_active_api_key: false,
+                credentials: Vec.new(),
+            }
+        }
+
+        let s_l1: u64 = 0u64
+        let s_l2: u64 = 0u64
+        let s_l3: u64 = 0u64
+        let s_l4: u64 = 0u64
+        let s_l5: u64 = 0u64
+        let s_curl: u64 = 0u64
+        let s_browser: u64 = 0u64
+        let s_auth: u64 = 0u64
+        let s_needs_cookie = false
+        let s_needs_auth = false
+
+        let route_items: Vec<std.json.Value> = Vec.new()
+        let covered_manifest_ids: Set<str> = Set.new()
+
+        // 1. Add all route_templates rows + attach matching action manifests
+        for ri in 0..routes.len() {
+            let r = routes[ri]
+            let attached_actions: Vec<std.json.Value> = Vec.new()
+            for mi in 0..manifests.len() {
+                let m = manifests[mi]
+                let (_, _, m_pat) = extract_plan_method_and_url(m.execution_plan_json)
+                let linked_by_id = match m.route_template_id {
+                    .Some(rid) => rid == r.id,
+                    .None => false,
+                }
+                if linked_by_id || m_pat == r.pattern {
+                    let _ = covered_manifest_ids.insert(m.id.clone())
+                    let ao = std.json.object()
+                    ao.push("id", std.json.Value.Str { value: m.id.clone() })
+                    ao.push("tool", std.json.Value.Str { value: "${s.domain}.${m.action_name}" })
+                    ao.push("actionName", std.json.Value.Str { value: m.action_name.clone() })
+                    ao.push("version", std.json.Value.from_i64(m.version))
+                    ao.push("sideEffect", std.json.Value.Str { value: yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect) })
+                    ao.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+                    ao.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level) })
+                    ao.push("preferredExecutor", std.json.Value.Str { value: m.preferred_executor.clone() })
+                    ao.push("driftScore", std.json.Value.from_f64(m.drift_score))
+                    attached_actions.push(ao.finish())
+                }
+            }
+
+            let cookie_ok = !r.needs_cookie || auth_st.has_active_cookie
+            let auth_ok = !r.needs_authorization || auth_st.has_active_authorization || auth_st.has_active_api_key
+            let auth_ready = cookie_ok && auth_ok
+
+            if r.needs_cookie { s_needs_cookie = true }
+            if r.needs_authorization { s_needs_auth = true }
+            if r.curl_viable && !r.needs_browser { s_curl += 1u64; g_curl += 1u64 }
+            if r.needs_browser { s_browser += 1u64; g_browser += 1u64 }
+            if r.needs_cookie || r.needs_authorization { s_auth += 1u64; g_auth += 1u64 }
+            match r.fetch_level {
+                .HttpPublic => { s_l1 += 1u64; g_l1 += 1u64 },
+                .HttpCookie => { s_l2 += 1u64; g_l2 += 1u64 },
+                .HttpAuth => { s_l3 += 1u64; g_l3 += 1u64 },
+                .BrowserPublic => { s_l4 += 1u64; g_l4 += 1u64 },
+                .BrowserAuth => { s_l5 += 1u64; g_l5 += 1u64 },
+            }
+
+            let ro = std.json.object()
+            ro.push("id", std.json.Value.Str { value: r.id.clone() })
+            ro.push("source", std.json.Value.Str { value: "route_template" })
+            ro.push("httpMethod", std.json.Value.Str { value: r.http_method.clone() })
+            ro.push("pattern", std.json.Value.Str { value: r.pattern.clone() })
+            ro.push("sampleUrl", std.json.Value.Str { value: r.sample_url.clone() })
+            ro.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(r.fetch_level) })
+            ro.push("fetchLevelRank", std.json.Value.from_i64(yaweb.lib.manifest_schema.fetch_level_rank(r.fetch_level)))
+            ro.push("needsBrowser", std.json.Value.Bool { value: r.needs_browser })
+            ro.push("needsCookie", std.json.Value.Bool { value: r.needs_cookie })
+            ro.push("needsAuthorization", std.json.Value.Bool { value: r.needs_authorization })
+            ro.push("curlViable", std.json.Value.Bool { value: r.curl_viable })
+            ro.push("preferredExecutor", std.json.Value.Str { value: if r.needs_browser && !r.curl_viable { "browser" } else { "http" } })
+            match r.auth_header_name {
+                .Some(h) => ro.push("authHeaderName", std.json.Value.Str { value: h.clone() }),
+                .None => ro.push("authHeaderName", std.json.Value.Null),
+            }
+            match r.auth_scheme {
+                .Some(sc) => ro.push("authScheme", std.json.Value.Str { value: sc.clone() }),
+                .None => ro.push("authScheme", std.json.Value.Null),
+            }
+            let cn = std.json.Value.parse(r.cookie_names_json) catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
+            ro.push("cookieNames", cn)
+            match r.http_probe_status {
+                .Some(st) => ro.push("httpProbeStatus", std.json.Value.from_i64(st)),
+                .None => ro.push("httpProbeStatus", std.json.Value.Null),
+            }
+            match r.browser_reason {
+                .Some(br) => ro.push("browserReason", std.json.Value.Str { value: br.clone() }),
+                .None => ro.push("browserReason", std.json.Value.Null),
+            }
+            match r.last_probed_at {
+                .Some(lp) => ro.push("lastProbedAt", std.json.Value.Str { value: lp.clone() }),
+                .None => ro.push("lastProbedAt", std.json.Value.Null),
+            }
+            ro.push("authReady", std.json.Value.Bool { value: auth_ready })
+            ro.push("actions", std.json.Value.List { items: attached_actions.items })
+            route_items.push(ro.finish())
+            g_routes += 1u64
+        }
+
+        // 2. Include any action manifests whose route wasn't in route_templates (e.g. hand-authored actions like bahn.de.search_stations)
+        let action_items: Vec<std.json.Value> = Vec.with_capacity(manifests.len())
+        for mi in 0..manifests.len() {
+            let m = manifests[mi]
+            let (m_method, m_url, m_pat) = extract_plan_method_and_url(m.execution_plan_json)
+            let cookie_ok = !m.needs_cookie || auth_st.has_active_cookie
+            let auth_ok = !m.needs_authorization || auth_st.has_active_authorization || auth_st.has_active_api_key
+            let auth_ready = cookie_ok && auth_ok
+            if m.needs_cookie { s_needs_cookie = true }
+            if m.needs_authorization { s_needs_auth = true }
+
+            let ao = std.json.object()
+            ao.push("id", std.json.Value.Str { value: m.id.clone() })
+            ao.push("tool", std.json.Value.Str { value: "${s.domain}.${m.action_name}" })
+            ao.push("actionName", std.json.Value.Str { value: m.action_name.clone() })
+            ao.push("version", std.json.Value.from_i64(m.version))
+            ao.push("sideEffect", std.json.Value.Str { value: yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect) })
+            ao.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+            ao.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level) })
+            ao.push("fetchLevelRank", std.json.Value.from_i64(yaweb.lib.manifest_schema.fetch_level_rank(m.fetch_level)))
+            ao.push("preferredExecutor", std.json.Value.Str { value: m.preferred_executor.clone() })
+            ao.push("needsBrowser", std.json.Value.Bool { value: m.needs_browser })
+            ao.push("needsCookie", std.json.Value.Bool { value: m.needs_cookie })
+            ao.push("needsAuthorization", std.json.Value.Bool { value: m.needs_authorization })
+            ao.push("curlViable", std.json.Value.Bool { value: m.curl_viable })
+            ao.push("authReady", std.json.Value.Bool { value: auth_ready })
+            ao.push("driftScore", std.json.Value.from_f64(m.drift_score))
+            ao.push("description", std.json.Value.Str { value: yaweb.lib.manifest_schema.input_schema_description(m) })
+            ao.push("pattern", std.json.Value.Str { value: m_pat.clone() })
+            ao.push("sampleUrl", std.json.Value.Str { value: m_url.clone() })
+            ao.push("httpMethod", std.json.Value.Str { value: m_method.clone() })
+            let action_val = ao.finish()
+            action_items.push(action_val.clone())
+            g_actions += 1u64
+
+            if !covered_manifest_ids.contains(m.id) {
+                if m.curl_viable && !m.needs_browser { s_curl += 1u64; g_curl += 1u64 }
+                if m.needs_browser { s_browser += 1u64; g_browser += 1u64 }
+                if m.needs_cookie || m.needs_authorization { s_auth += 1u64; g_auth += 1u64 }
+                match m.fetch_level {
+                    .HttpPublic => { s_l1 += 1u64; g_l1 += 1u64 },
+                    .HttpCookie => { s_l2 += 1u64; g_l2 += 1u64 },
+                    .HttpAuth => { s_l3 += 1u64; g_l3 += 1u64 },
+                    .BrowserPublic => { s_l4 += 1u64; g_l4 += 1u64 },
+                    .BrowserAuth => { s_l5 += 1u64; g_l5 += 1u64 },
+                }
+
+                let single_act: Vec<std.json.Value> = [action_val]
+                let ro = std.json.object()
+                ro.push("id", std.json.Value.Str { value: "manifest:${m.id}" })
+                ro.push("source", std.json.Value.Str { value: "manifest" })
+                ro.push("httpMethod", std.json.Value.Str { value: m_method })
+                ro.push("pattern", std.json.Value.Str { value: m_pat })
+                ro.push("sampleUrl", std.json.Value.Str { value: m_url })
+                ro.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level) })
+                ro.push("fetchLevelRank", std.json.Value.from_i64(yaweb.lib.manifest_schema.fetch_level_rank(m.fetch_level)))
+                ro.push("needsBrowser", std.json.Value.Bool { value: m.needs_browser })
+                ro.push("needsCookie", std.json.Value.Bool { value: m.needs_cookie })
+                ro.push("needsAuthorization", std.json.Value.Bool { value: m.needs_authorization })
+                ro.push("curlViable", std.json.Value.Bool { value: m.curl_viable })
+                ro.push("preferredExecutor", std.json.Value.Str { value: m.preferred_executor.clone() })
+                match m.auth_header_name {
+                    .Some(h) => ro.push("authHeaderName", std.json.Value.Str { value: h.clone() }),
+                    .None => ro.push("authHeaderName", std.json.Value.Null),
+                }
+                match m.auth_scheme {
+                    .Some(sc) => ro.push("authScheme", std.json.Value.Str { value: sc.clone() }),
+                    .None => ro.push("authScheme", std.json.Value.Null),
+                }
+                let cn = std.json.Value.parse(m.cookie_names_json) catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
+                ro.push("cookieNames", cn)
+                ro.push("httpProbeStatus", std.json.Value.Null)
+                match m.browser_reason {
+                    .Some(br) => ro.push("browserReason", std.json.Value.Str { value: br.clone() }),
+                    .None => ro.push("browserReason", std.json.Value.Null),
+                }
+                ro.push("lastProbedAt", std.json.Value.Null)
+                ro.push("authReady", std.json.Value.Bool { value: auth_ready })
+                ro.push("actions", std.json.Value.List { items: single_act.items })
+                route_items.push(ro.finish())
+                g_routes += 1u64
+            }
+        }
+
+        let cred_vals: Vec<std.json.Value> = Vec.with_capacity(auth_st.credentials.len())
+        for ci in 0..auth_st.credentials.len() {
+            cred_vals.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(auth_st.credentials[ci]))
+        }
+        let missing_auth: Vec<std.json.Value> = Vec.new()
+        if s_needs_cookie && !auth_st.has_active_cookie {
+            missing_auth.push(std.json.Value.Str { value: "cookie" })
+        }
+        if s_needs_auth && !auth_st.has_active_authorization && !auth_st.has_active_api_key {
+            missing_auth.push(std.json.Value.Str { value: "authorization" })
+        }
+
+        let auth_satisfied = missing_auth.is_empty()
+        let vault_obj = std.json.object()
+        vault_obj.push("hasActiveCookie", std.json.Value.Bool { value: auth_st.has_active_cookie })
+        vault_obj.push("hasActiveAuthorization", std.json.Value.Bool { value: auth_st.has_active_authorization })
+        vault_obj.push("hasActiveApiKey", std.json.Value.Bool { value: auth_st.has_active_api_key })
+        vault_obj.push("missingCredentials", std.json.Value.List { items: missing_auth.items })
+        vault_obj.push("authSatisfied", std.json.Value.Bool { value: auth_satisfied })
+        vault_obj.push("credentials", std.json.Value.List { items: cred_vals.items })
+
+        let so = std.json.object()
+        so.push("id", std.json.Value.Str { value: s.id.clone() })
+        so.push("domain", std.json.Value.Str { value: s.domain.clone() })
+        so.push("displayName", std.json.Value.Str { value: s.display_name.clone() })
+        so.push("authType", std.json.Value.Str { value: s.auth_type.clone() })
+        so.push("status", std.json.Value.Str { value: s.status.clone() })
+        so.push("updatedAt", std.json.Value.Str { value: s.updated_at.clone() })
+        so.push("totalRoutes", std.json.Value.from_u64(route_items.len()))
+        so.push("totalActions", std.json.Value.from_u64(action_items.len()))
+        so.push("curlViableCount", std.json.Value.from_u64(s_curl))
+        so.push("browserRequiredCount", std.json.Value.from_u64(s_browser))
+        so.push("authRequiredCount", std.json.Value.from_u64(s_auth))
+        so.push("levelCounts", build_level_counts_json(s_l1, s_l2, s_l3, s_l4, s_l5))
+        so.push("authVault", vault_obj.finish())
+        so.push("routes", std.json.Value.List { items: route_items.items })
+        so.push("actions", std.json.Value.List { items: action_items.items })
+        site_vals.push(so.finish())
+    }
+
+    let summary = std.json.object()
+    summary.push("totalSites", std.json.Value.from_u64(sites.len()))
+    summary.push("totalRoutes", std.json.Value.from_u64(g_routes))
+    summary.push("totalActions", std.json.Value.from_u64(g_actions))
+    summary.push("curlViableRoutes", std.json.Value.from_u64(g_curl))
+    summary.push("browserRequiredRoutes", std.json.Value.from_u64(g_browser))
+    summary.push("authRequiredRoutes", std.json.Value.from_u64(g_auth))
+    summary.push("levels", build_level_counts_json(g_l1, g_l2, g_l3, g_l4, g_l5))
+
+    let root = std.json.object()
+    root.push("summary", summary.finish())
+    root.push("sites", std.json.Value.List { items: site_vals.items })
+    json_response(200u16, root.finish())
+}
+
+priv fn resolve_site(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id_or_domain: str,
+) -> Result<yaweb.db.schema.sites.SiteRow, yaweb.utils.error.YawebError> needs { std.sys.Fs } {
+    if (yaweb.db.queries.get_site_by_id(mut handle, site_id_or_domain) catch { _ => .None }) is .Some(s) {
+        return .Ok(s)
+    }
+    let by_dom = yaweb.db.queries.get_site_by_domain(mut handle, site_id_or_domain) catch {
+        e => return .Err(e)
+    }
+    match by_dom {
+        .Some(s2) => .Ok(s2),
+        .None => .Err(yaweb.utils.error.manifest_not_found_error("Site '$site_id_or_domain' not found")),
+    }
+}
+
+pub fn list_site_routes_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id_or_domain: str,
+) -> http.Response needs { std.sys.Fs } {
+    let site = match resolve_site(mut handle, site_id_or_domain) {
+        .Ok(s) => s,
+        .Err(e) => return error_json_response(e),
+    }
+    let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, site.id) catch {
+        e => return error_json_response(e)
+    }
+    let items: Vec<std.json.Value> = Vec.with_capacity(routes.len())
+    for i in 0..routes.len() {
+        items.push(yaweb.db.schema.route_templates.route_template_to_json(routes[i]))
+    }
+    let root = std.json.object()
+    root.push("site", yaweb.db.schema.sites.site_to_json(site))
+    root.push("routes", std.json.Value.List { items: items.items })
+    json_response(200u16, root.finish())
+}
+
+pub fn probe_site_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    site_id_or_domain: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client, yaweb.service.monitor.PerfMonitor } {
+    let site_id = match resolve_site(mut handle, site_id_or_domain) {
+        .Ok(s) => s.id,
+        .Err(e) => return error_json_response(e),
+    }
+    let summary = yaweb.service.indexer.prober.probe_site(
+        mut handle,
+        site_id,
+        runner_cfg.signing_secret,
+        runner_cfg.default_timeout_ms,
+    ) catch { e => return error_json_response(e) }
+    json_response(200u16, yaweb.service.indexer.prober.site_probe_summary_to_json(summary))
+}
+
+pub fn get_site_auth_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id_or_domain: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let site = match resolve_site(mut handle, site_id_or_domain) {
+        .Ok(s) => s,
+        .Err(e) => return error_json_response(e),
+    }
+    let auth_st = yaweb.db.queries.get_site_auth_status(mut handle, site.id) catch {
+        e => return error_json_response(e)
+    }
+    let creds: Vec<std.json.Value> = Vec.with_capacity(auth_st.credentials.len())
+    for i in 0..auth_st.credentials.len() {
+        creds.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(auth_st.credentials[i]))
+    }
+    let root = std.json.object()
+    root.push("site", yaweb.db.schema.sites.site_to_json(site))
+    root.push("hasActiveCookie", std.json.Value.Bool { value: auth_st.has_active_cookie })
+    root.push("hasActiveAuthorization", std.json.Value.Bool { value: auth_st.has_active_authorization })
+    root.push("hasActiveApiKey", std.json.Value.Bool { value: auth_st.has_active_api_key })
+    root.push("credentials", std.json.Value.List { items: creds.items })
+    json_response(200u16, root.finish())
+}
+
+pub fn set_site_auth_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    site_id_or_domain: str,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch {
+        _ => return error_json_response(yaweb.utils.error.input_validation_error("Invalid JSON body"))
+    }
+    let site = match resolve_site(mut handle, site_id_or_domain) {
+        .Ok(s) => s,
+        .Err(e) => return error_json_response(e),
+    }
+
+    let cred_type = if body.get_view("credentialType") is .Some(t) {
+        (t.as_str() ?? "").trim()
+    } else if body.get_view("credential_type") is .Some(t) {
+        (t.as_str() ?? "").trim()
+    } else { "" }
+    let raw_val = if body.get_view("value") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+    if cred_type.is_empty() || raw_val.is_empty() {
+        return error_json_response(yaweb.utils.error.input_validation_error("credentialType and value are required"))
+    }
+
+    let default_hdr = if cred_type == "cookie" { "Cookie" } else if cred_type == "api_key" { "X-API-Key" } else { "Authorization" }
+    let header_name = if body.get_view("headerName") is .Some(h) {
+        let s = (h.as_str() ?? "").trim()
+        if s.is_empty() { default_hdr } else { s }
+    } else { default_hdr }
+    let auth_scheme: Option<str> = if body.get_view("authScheme") is .Some(sc) {
+        let s = (sc.as_str() ?? "").trim()
+        if s.is_empty() { Option.None } else { Option.Some(s) }
+    } else if cred_type == "authorization" {
+        Option.Some("Bearer")
+    } else if cred_type == "api_key" {
+        Option.Some("ApiKey")
+    } else {
+        Option.None
+    }
+    let expires_at: Option<str> = if body.get_view("expiresAt") is .Some(ex) {
+        let s = (ex.as_str() ?? "").trim()
+        if s.is_empty() { Option.None } else { Option.Some(s) }
+    } else { Option.None }
+    let source = if body.get_view("source") is .Some(sr) {
+        let s = (sr.as_str() ?? "manual").trim()
+        if s.is_empty() { "manual" } else { s }
+    } else { "manual" }
+
+    let cookie_names_json = if cred_type == "cookie" {
+        yaweb.lib.manifest_schema.encode_string_list_json(yaweb.lib.manifest_schema.parse_cookie_header_names(raw_val))
+    } else {
+        "[]"
+    }
+    let enc = yaweb.utils.crypto.encrypt_vault_secret(raw_val, runner_cfg.signing_secret) catch {
+        e => return error_json_response(e)
+    }
+    let saved = yaweb.db.queries.upsert_site_credential(
+        mut handle,
+        site.id,
+        cred_type,
+        header_name,
+        auth_scheme,
+        enc,
+        cookie_names_json,
+        source,
+        expires_at,
+    ) catch { e => return error_json_response(e) }
+
+    if site.auth_type == "none" {
+        let next_at = if cred_type == "cookie" { "cookie_vault" } else if cred_type == "api_key" { "api_key" } else { "oauth" }
+        let _ = yaweb.db.queries.update_site_auth_type(mut handle, site.id, next_at) catch { _ => () }
+    }
+
+    let root = std.json.object()
+    root.push("stored", std.json.Value.Bool { value: true })
+    root.push("credential", yaweb.db.schema.site_credentials.site_credential_to_public_json(saved))
+    json_response(201u16, root.finish())
+}
+
+pub fn revoke_site_auth_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id_or_domain: str,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let body = if body_bytes.len() == 0u64 {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.object().finish() }
+    }
+    let site = match resolve_site(mut handle, site_id_or_domain) {
+        .Ok(s) => s,
+        .Err(e) => return error_json_response(e),
+    }
+    let cred_type = if body.get_view("credentialType") is .Some(t) {
+        (t.as_str() ?? "all").trim()
+    } else { "all" }
+    yaweb.db.queries.mark_site_credential_status(mut handle, site.id, cred_type, "revoked") catch {
+        e => return error_json_response(e)
+    }
+    let root = std.json.object()
+    root.push("revoked", std.json.Value.Bool { value: true })
+    root.push("siteId", std.json.Value.Str { value: site.id })
+    root.push("credentialType", std.json.Value.Str { value: cred_type })
     json_response(200u16, root.finish())
 }
 
@@ -85,7 +583,7 @@ pub fn upsert_site_handler(
 pub fn list_manifests_handler(
     mut handle: yaweb.db.client.DatabaseHandle,
     query: Map<str, str>,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, yaweb.service.monitor.PerfMonitor } {
     let domain = query.lookup("domain") ?? ""
     let status = query.lookup("status") ?? ""
     if !status.is_empty() {
@@ -160,6 +658,28 @@ pub fn create_manifest_handler(
     let status = yaweb.lib.manifest_schema.parse_manifest_status(st_str) catch { e => return error_json_response(e) }
 
     let req_auth = if body.get_view("requires_auth") is .Some(ra) { ra.as_bool() ?? false } else { false }
+    let needs_browser = if body.get_view("needs_browser") is .Some(nb) { nb.as_bool() ?? false } else { false }
+    let needs_cookie = if body.get_view("needs_cookie") is .Some(nc) { nc.as_bool() ?? false } else { false }
+    let needs_authorization = if body.get_view("needs_authorization") is .Some(na) { na.as_bool() ?? false } else { false }
+    let curl_viable = if body.get_view("curl_viable") is .Some(cv) { cv.as_bool() ?? !needs_browser } else { !needs_browser }
+    let preferred_executor = if body.get_view("preferred_executor") is .Some(pe) { pe.as_str() ?? "http" } else { if needs_browser && !curl_viable { "browser" } else { "http" } }
+    let auth_header_name: Option<str> = if body.get_view("auth_header_name") is .Some(ah) { ah.as_str() } else { Option.None }
+    let auth_scheme: Option<str> = if body.get_view("auth_scheme") is .Some(sc) { sc.as_str() } else { Option.None }
+    let browser_reason: Option<str> = if body.get_view("browser_reason") is .Some(br) { br.as_str() } else { Option.None }
+    let route_template_id: Option<str> = if body.get_view("route_template_id") is .Some(rt) { rt.as_str() } else { Option.None }
+    let cookie_names_json = if body.get_view("cookie_names") is .Some(cn) && cn.is_array() {
+        (body.get("cookie_names") catch { _ => std.json.Value.Null }).encode()
+    } else {
+        "[]"
+    }
+    let fetch_level = if body.get_view("fetch_level") is .Some(fl) && fl.as_str() is .Some(fls) {
+        yaweb.lib.manifest_schema.parse_fetch_level(fls) catch {
+            e => return error_json_response(e)
+        }
+    } else {
+        yaweb.lib.manifest_schema.compute_fetch_level(needs_browser, needs_cookie, needs_authorization || req_auth)
+    }
+
     let input_schema = body.get("input_schema") catch { _ => std.json.object().finish() }
     let exec_plan = body.get("execution_plan") catch { _ => std.json.object().finish() }
     let verify_rules = body.get("verify_rules") catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
@@ -168,10 +688,21 @@ pub fn create_manifest_handler(
     let candidate = yaweb.lib.manifest_schema.ActionManifest {
         id: id,
         site_id: site_id,
+        route_template_id: route_template_id,
         action_name: action_name,
         version: version,
         side_effect: side_effect,
-        requires_auth: req_auth,
+        requires_auth: req_auth || needs_cookie || needs_authorization,
+        fetch_level: fetch_level,
+        needs_browser: needs_browser,
+        needs_cookie: needs_cookie,
+        needs_authorization: needs_authorization,
+        auth_header_name: auth_header_name,
+        auth_scheme: auth_scheme,
+        cookie_names_json: cookie_names_json,
+        curl_viable: curl_viable,
+        preferred_executor: preferred_executor,
+        browser_reason: browser_reason,
         status: status,
         input_schema_json: input_schema.encode(),
         execution_plan_json: exec_plan.encode(),
@@ -225,7 +756,7 @@ pub fn execute_action_handler(
     idem_header: Option<str>,
     approval_header: Option<str>,
     actor_header: Option<str>,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
     let body = if body_bytes.len() == 0u64 {
         std.json.object().finish()
     } else {
@@ -305,7 +836,7 @@ pub fn get_receipt_handler(mut handle: yaweb.db.client.DatabaseHandle, id: str) 
 pub fn list_drift_handler(
     mut handle: yaweb.db.client.DatabaseHandle,
     query: Map<str, str>,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, yaweb.service.monitor.PerfMonitor } {
     let manifest_id = query.lookup("manifestId") ?? ""
     let checks = yaweb.db.queries.list_recent_drift_checks(mut handle, manifest_id, 50i64) catch {
         e => return error_json_response(e)
@@ -342,7 +873,7 @@ pub fn run_canary_handler(
     mut handle: yaweb.db.client.DatabaseHandle,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
     body_bytes: [u8],
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
     let body = if body_bytes.len() == 0u64 {
         std.json.object().finish()
     } else {
@@ -355,10 +886,122 @@ pub fn run_canary_handler(
         mut handle,
         runner_cfg,
         include_drafts,
-        10i64,
-        50.0,
+        yaweb.utils.constant.DEFAULT_CANARY_WINDOW.to_i64(),
+        yaweb.utils.constant.DEFAULT_DRIFT_DEGRADED_THRESHOLD,
         use_temp,
     ) catch { e => return error_json_response(e) }
 
     json_response(200u16, yaweb.service.canary.canary.canary_summary_to_json(summary))
+}
+
+pub fn compile_trace_handler(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    query: Map<str, str>,
+    content_type_header: Option<str>,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, yaweb.service.monitor.PerfMonitor } {
+    if body_bytes.len() == 0u64 {
+        return error_json_response(yaweb.utils.error.input_validation_error("Request body is empty"))
+    }
+
+    let ct = match content_type_header {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let is_zip = ct.contains("application/zip")
+        || ct.contains("application/octet-stream")
+        || (body_bytes.len() >= 2u64 && body_bytes[0u64] == 80u8 && body_bytes[1u64] == 75u8)
+
+    let q_site = query.lookup("site") ?? ""
+    let q_action = query.lookup("action") ?? ""
+    let q_all_raw = query.lookup("all") ?? ""
+    let q_all = q_all_raw == "true" || q_all_raw == "1"
+
+    let res = if is_zip {
+        yaweb.service.indexer.compiler.compile_trace_zip_bytes(
+            mut handle,
+            body_bytes,
+            q_site,
+            q_action,
+            q_all,
+        ) catch { e => return error_json_response(e) }
+    } else {
+        let body = std.json.Value.parse_bytes(body_bytes) catch {
+            _ => return error_json_response(yaweb.utils.error.input_validation_error("Invalid JSON or ZIP trace body"))
+        }
+        let site_ov = if body.get_view("site") is .Some(s) { s.as_str() ?? q_site.clone() } else { q_site.clone() }
+        let action_ov = if body.get_view("actionName") is .Some(a) {
+            a.as_str() ?? q_action.clone()
+        } else if body.get_view("action") is .Some(a) {
+            a.as_str() ?? q_action.clone()
+        } else {
+            q_action.clone()
+        }
+        let compile_all = if body.get_view("compileAll") is .Some(ca) { ca.as_bool() ?? q_all } else { q_all }
+
+        // Accept either { har, accessibility, interactions, metadata } OR raw HAR { log: { entries: [...] } }
+        let har_opt: Option<std.json.Value> = if body.get_view("har") is .Some(_) {
+            let h = body.get("har") catch { _ => std.json.Value.Null }
+            if h.is_object() { .Some(h) } else { .None }
+        } else if body.get_view("log") is .Some(_) {
+            .Some(body.clone())
+        } else {
+            .None
+        }
+        let acc_opt: Option<std.json.Value> = if body.get_view("accessibility") is .Some(_) {
+            let a = body.get("accessibility") catch { _ => std.json.Value.Null }
+            if a.is_object() { .Some(a) } else { .None }
+        } else {
+            .None
+        }
+        let inter_opt: Option<std.json.Value> = if body.get_view("interactions") is .Some(_) {
+            let iv = body.get("interactions") catch { _ => std.json.Value.Null }
+            if iv.is_object() { .Some(iv) } else { .None }
+        } else {
+            .None
+        }
+        let meta_opt: Option<std.json.Value> = if body.get_view("metadata") is .Some(_) {
+            let m = body.get("metadata") catch { _ => std.json.Value.Null }
+            if m.is_object() { .Some(m) } else { .None }
+        } else {
+            .None
+        }
+
+        let artifacts = yaweb.service.indexer.compiler.TraceArtifacts {
+            har: har_opt,
+            accessibility: acc_opt,
+            interactions: inter_opt,
+            metadata: meta_opt,
+        }
+        yaweb.service.indexer.compiler.compile_trace_artifacts(
+            mut handle,
+            artifacts,
+            "<api/traces/compile>",
+            site_ov,
+            action_ov,
+            compile_all,
+        ) catch { e => return error_json_response(e) }
+    }
+
+    let r_vals: Vec<std.json.Value> = Vec.with_capacity(res.route_templates.len())
+    for i in 0..res.route_templates.len() {
+        r_vals.push(std.json.Value.Str { value: res.route_templates[i].pattern.clone() })
+    }
+    let m_vals: Vec<std.json.Value> = Vec.with_capacity(res.manifests.len())
+    for i in 0..res.manifests.len() {
+        let m = res.manifests[i]
+        let mo = std.json.object()
+        mo.push("id", std.json.Value.Str { value: m.id.clone() })
+        mo.push("action_name", std.json.Value.Str { value: m.action_name.clone() })
+        mo.push("version", std.json.Value.from_i64(m.version))
+        mo.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+        mo.push("side_effect", std.json.Value.Str { value: yaweb.lib.manifest_schema.side_effect_to_str(m.side_effect) })
+        mo.push("kind", std.json.Value.Str { value: yaweb.lib.manifest_schema.execution_plan_kind(m) })
+        m_vals.push(mo.finish())
+    }
+    let root = std.json.object()
+    root.push("site", std.json.Value.Str { value: res.site.domain })
+    root.push("routeTemplates", std.json.Value.List { items: r_vals.items })
+    root.push("manifests", std.json.Value.List { items: m_vals.items })
+    json_response(201u16, root.finish())
 }

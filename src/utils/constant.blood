@@ -1,9 +1,9 @@
 namespace yaweb.utils.constant
 
-pub const API: str = "api"
 pub const VERSION: str = "0.1.0"
 pub const DEFAULT_DATABASE_PATH: str = "./data/openagentweb.db"
 pub const SQLITE_BUSY_TIMEOUT_MS: i64 = 5000
 pub const DEFAULT_CANARY_WINDOW: u64 = 10
 pub const DEFAULT_DRIFT_DEGRADED_THRESHOLD: f64 = 50.0
+pub const DEFAULT_MONITOR_SLOW_MS: u64 = 100
 pub const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (X11; Linux aarch64) yaweb/0.1.0 (blood)"

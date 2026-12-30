@@ -1,7 +1,7 @@
 namespace yaweb.service.mcp.mcp_server_tests
 
 test "exposes published <domain>.<action_name> MCP tools, executes read/write/irreversible, and refreshes on publish" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), yaweb.service.monitor.PerfMonitor.Noop } {
         http.ClientStubCtrl.on_get("/demo/items/42", 200u16, r#"{"ok":true,"item":{"id":"42","name":"Mechanical Action Keyboard"}}"#)
         http.ClientStubCtrl.on_post("/demo/bookings", 201u16, r#"{"ok":true,"status":"confirmed","booking_id":"bk_1"}"#)
         http.ClientStubCtrl.on_post("/demo/payments/charge", 201u16, r#"{"ok":true,"charged":true}"#)
@@ -86,5 +86,15 @@ test "exposes published <domain>.<action_name> MCP tools, executes read/write/ir
         let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#).view_of())
         let out_after = session.take_outbound()
         assert out_after[0].bytes.to_str()?.contains("demo.yaweb.local.lookup_item_v2")
+
+        // 7. Read live runtime monitor resource via MCP
+        let read_mon = r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"yaweb://monitor"}}"#
+        if session.feed(std.bytes.of_str(read_mon).view_of()) is .Some(ev) {
+            yaweb.service.mcp.mcp_server.handle_event(mut session, mut handle, mut ctx, ev)
+        }
+        let out_mon = session.take_outbound()
+        assert out_mon.len() == 1u64
+        let mon_txt = out_mon[0].bytes.to_str()?
+        assert mon_txt.contains("trackedModules")
     }
 }

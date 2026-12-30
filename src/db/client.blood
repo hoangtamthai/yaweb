@@ -45,6 +45,87 @@ priv fn load_schema_sql() -> str needs { std.sys.Fs } fails { yaweb.utils.error.
     fail yaweb.utils.error.database_error("Could not locate db/schema.sql")
 }
 
+priv fn table_columns(mut db: bsqlite.Database, table_name: str) -> Set<str> needs { std.sys.Fs } {
+    let cols: Set<str> = Set.new()
+    let rows = db.query("PRAGMA table_info($table_name);") catch { _ => return cols }
+    for i in 0..rows.len() {
+        if rows.cell(i, 1u64) is .Some(v) {
+            if v.as_str() is .Some(name) {
+                let _ = cols.insert(name)
+            }
+        }
+    }
+    cols
+}
+
+priv fn ensure_column(
+    mut db: bsqlite.Database,
+    cols: Set<str>,
+    table_name: str,
+    col_name: str,
+    col_def: str,
+) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    if !cols.contains(col_name) {
+        let _ = db.exec("ALTER TABLE $table_name ADD COLUMN $col_name $col_def;") catch {
+            _ => fail yaweb.utils.error.database_error("Failed to migrate $table_name.$col_name")
+        }
+    }
+}
+
+priv fn migrate_existing_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    // 1. Migrate route_templates columns on pre-existing databases
+    let rt_cols = table_columns(mut db, "route_templates")
+    ensure_column(mut db, rt_cols, "route_templates", "http_method", "TEXT NOT NULL DEFAULT 'GET'")?
+    ensure_column(mut db, rt_cols, "route_templates", "fetch_level", "TEXT NOT NULL DEFAULT 'http_public'")?
+    ensure_column(mut db, rt_cols, "route_templates", "needs_browser", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column(mut db, rt_cols, "route_templates", "needs_cookie", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column(mut db, rt_cols, "route_templates", "needs_authorization", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column(mut db, rt_cols, "route_templates", "auth_header_name", "TEXT")?
+    ensure_column(mut db, rt_cols, "route_templates", "auth_scheme", "TEXT")?
+    ensure_column(mut db, rt_cols, "route_templates", "cookie_names", "TEXT NOT NULL DEFAULT '[]'")?
+    ensure_column(mut db, rt_cols, "route_templates", "curl_viable", "INTEGER NOT NULL DEFAULT 1")?
+    ensure_column(mut db, rt_cols, "route_templates", "http_probe_status", "INTEGER")?
+    ensure_column(mut db, rt_cols, "route_templates", "browser_reason", "TEXT")?
+    ensure_column(mut db, rt_cols, "route_templates", "last_probed_at", "TEXT")?
+
+    // 2. Migrate action_manifests columns on pre-existing databases
+    let am_cols = table_columns(mut db, "action_manifests")
+    ensure_column(mut db, am_cols, "action_manifests", "route_template_id", "TEXT")?
+    ensure_column(mut db, am_cols, "action_manifests", "fetch_level", "TEXT NOT NULL DEFAULT 'http_public'")?
+    ensure_column(mut db, am_cols, "action_manifests", "needs_browser", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column(mut db, am_cols, "action_manifests", "needs_cookie", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column(mut db, am_cols, "action_manifests", "needs_authorization", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_column(mut db, am_cols, "action_manifests", "auth_header_name", "TEXT")?
+    ensure_column(mut db, am_cols, "action_manifests", "auth_scheme", "TEXT")?
+    ensure_column(mut db, am_cols, "action_manifests", "cookie_names", "TEXT NOT NULL DEFAULT '[]'")?
+    ensure_column(mut db, am_cols, "action_manifests", "curl_viable", "INTEGER NOT NULL DEFAULT 1")?
+    ensure_column(mut db, am_cols, "action_manifests", "preferred_executor", "TEXT NOT NULL DEFAULT 'http'")?
+    ensure_column(mut db, am_cols, "action_manifests", "browser_reason", "TEXT")?
+
+    // 3. Create post-migration indexes on fetch_level
+    let _ = try { let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_routes_site_level ON route_templates(site_id, fetch_level);")? }
+    let _ = try { let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_manifests_fetch_level ON action_manifests(site_id, fetch_level);")? }
+
+    // 4. Backfill existing browser-only action_manifests whose fetch_level is still default http_public
+    let _ = try {
+        let _ = db.exec(
+            "UPDATE action_manifests SET needs_browser = 1, curl_viable = 0, preferred_executor = 'browser', fetch_level = CASE WHEN requires_auth = 1 THEN 'browser_auth' ELSE 'browser_public' END, browser_reason = COALESCE(browser_reason, 'browser_only_plan') WHERE fetch_level = 'http_public' AND json_extract(execution_plan, '$.kind') IN ('playwright', 'browser');"
+        )?
+    }
+
+    // 5. Backfill existing auth-required manifests / routes that haven't been classified yet
+    let _ = try {
+        let _ = db.exec(
+            "UPDATE action_manifests SET needs_authorization = 1, fetch_level = CASE WHEN needs_browser = 1 THEN 'browser_auth' ELSE 'http_auth' END WHERE requires_auth = 1 AND needs_cookie = 0 AND needs_authorization = 0;"
+        )?
+    }
+    let _ = try {
+        let _ = db.exec(
+            "UPDATE route_templates SET needs_authorization = 1, fetch_level = CASE WHEN needs_browser = 1 THEN 'browser_auth' ELSE 'http_auth' END WHERE requires_auth = 1 AND needs_cookie = 0 AND needs_authorization = 0;"
+        )?
+    }
+}
+
 pub fn open_database(db_path: str = "") -> DatabaseHandle needs { std.sys.Fs, std.sys.Clock } fails { yaweb.utils.error.YawebError } {
     let target = if db_path.is_empty() { yaweb.utils.constant.DEFAULT_DATABASE_PATH } else { db_path.clone() }
     let is_mem = target == ":memory:"
@@ -93,6 +174,13 @@ pub fn open_database(db_path: str = "") -> DatabaseHandle needs { std.sys.Fs, st
         _ => {
             bsqlite.Database.close(move db)
             fail yaweb.utils.error.database_error("Failed to execute db/schema.sql")
+        }
+    }
+
+    migrate_existing_schema(mut db) catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
         }
     }
 

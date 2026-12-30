@@ -13,15 +13,19 @@
 ```bash
 blood check                                     # Type & ownership check entire workspace
 blood test                                      # Run all native Blood tests
-blood build --release yaweb.server.main -o bin/yaweb-server
-blood build --release yaweb.cli.main    -o bin/yaweb-cli
-blood build --release yaweb.mcp.main    -o bin/yaweb-mcp
+blood build --release yaweb.server.main   -o bin/yaweb-server
+blood build --release yaweb.cli.main      -o bin/yaweb-cli
+blood build --release yaweb.mcp.main      -o bin/yaweb-mcp
+blood build --release yaweb.auth_mcp.main -o bin/yaweb-auth-mcp
 ./bin/yaweb-cli seed                            # Seed ./data/openagentweb.db
+./bin/yaweb-cli probe                           # Probe indexed routes for fastest HTTP/cURL vs browser & auth level
 ./bin/yaweb-server                              # Start HTTP server (0.0.0.0:55915)
-./bin/yaweb-mcp                                 # Start standalone stdio MCP server
+./bin/yaweb-mcp                                 # Start standalone stdio Action MCP server
+./bin/yaweb-auth-mcp                            # Start standalone stdio Auth / Cookie MCP server
 ./bin/yaweb-cli record <url> --site <domain>    # Record site via blood-browser -> .trace.zip
 ./bin/yaweb-cli compile <trace.zip>             # Compile HAR/DOM trace -> SQLite draft manifest
 ./bin/yaweb-cli canary                          # Run isolated temp-DB canary drift checks
+./bin/yaweb-cli monitor [--once] [--json]       # Live per-module latency monitor against running server
 ```
 
 ## Project Structure
@@ -33,36 +37,36 @@ yaweb/
 ├── bin/                             # Compiled native binaries (git-ignored)
 ├── data/                            # SQLite WAL database (openagentweb.db, git-ignored)
 ├── db/
-│   └── schema.sql                   # Canonical SQLite DDL (6 tables + indexes)
-├── public/                          # yastream-styled dark warm landing page & assets
+│   └── schema.sql                   # Canonical SQLite DDL (7 tables + indexes, incl. site_credentials & fetch_level)
+├── public/                          # yastream-styled dark warm landing page (Indexed Sites & Route Level Explorer)
 └── src/
     ├── server.blood                 # HTTP server entrypoint (0.0.0.0:PORT)
     ├── app.blood                    # http.App layer + route registry + CORS
-    ├── mcp.blood                    # Standalone stdio MCP entrypoint
-    ├── cli.blood                    # CLI (record | compile | list | publish | seed | canary)
-    ├── scripts/
-    │   ├── seed.blood               # Standalone seed entrypoint
-    │   └── canary.blood             # Standalone canary entrypoint
+    ├── mcp.blood                    # Standalone stdio Action MCP entrypoint
+    ├── auth_mcp.blood               # Standalone stdio Auth / Cookie MCP entrypoint
+    ├── cli.blood                    # CLI (record | compile | list | probe | publish | seed | canary | monitor)
     ├── api/
     │   ├── controller/
-    │   │   └── actions_api.blood    # REST handlers
+    │   │   └── actions_api.blood    # REST handlers (sites/overview, probe, auth vault, manifests, receipts)
     │   └── router/
     │       ├── api.blood            # /api/* routes
-    │       ├── mcp.blood            # /mcp HTTP JSON-RPC MCP route
-    │       ├── demo.blood           # /demo/* local target endpoints
+    │       ├── mcp.blood            # /mcp & /mcp/auth HTTP JSON-RPC MCP routes
+    │       ├── monitor.blood        # /monitor live UI + /api/monitor JSON/reset/config routes
+    │       ├── demo.blood           # /demo/* local target endpoints (L1-L5)
     │       ├── dashboard.blood      # yastream-styled admin dashboard (/dashboard?key=...)
     │       └── public.blood         # Landing page + static files
     ├── db/
-    │   ├── client.blood             # bsqlite init + WAL + foreign_keys + schema.sql bootstrap
-    │   ├── queries.blood            # Typed SQL queries, IMMEDIATE tx idempotency, drift score
+    │   ├── client.blood             # bsqlite init + WAL + foreign_keys + schema.sql & auto-migration
+    │   ├── queries.blood            # Typed SQL queries, IMMEDIATE tx idempotency, credential vault, drift score
     │   ├── seed.blood               # Idempotent seed_database()
-    │   └── schema/                  # Row structs matching db/schema.sql 1:1
+    │   └── schema/                  # Row structs matching db/schema.sql 1:1 (incl. site_credentials)
     ├── lib/
-    │   └── manifest_schema.blood    # ActionManifest validation, runtime input checks, JSON helpers
+    │   └── manifest_schema.blood    # FetchLevel, RequestProfile, ActionManifest validation, JSON helpers
     ├── service/
-    │   ├── indexer/                 # route_clusterer, blood-browser recorder, zip/HAR compiler
-    │   ├── runner/                  # template, verifier, http_executor, blood-browser executor, action_runner
-    │   ├── mcp/                     # Native pkg/mcp server (<domain>.<action_name> tools + resources)
+    │   ├── indexer/                 # route_clusterer, recorder, compiler, fast-path HTTP prober
+    │   ├── runner/                  # template, verifier, http_executor, browser_executor, action_runner
+    │   ├── mcp/                     # Action MCP (<domain>.<action_name>) + Auth MCP (cookie/auth vault)
+    │   ├── monitor/                 # Live per-module latency profiler (PerfMonitor service + bottleneck hints)
     │   └── canary/                  # Isolated temp-DB canary runner + rolling drift_score
     └── utils/
         ├── browser.blood            # blood-browser binary resolver & Process runner
@@ -70,5 +74,6 @@ yaweb/
         ├── crypto.blood             # SHA-256, canonical JSON hash, HMAC-SHA256, AES-256-GCM, UUIDv4
         ├── env.blood                # .env + EnvConfig loader
         ├── error.blood              # Typed YawebError enum
-        └── logger.blood             # yastream-style [NAME  ][L] logger
+        ├── logger.blood             # yastream-style [NAME  ][L] logger
+        └── text.blood               # Shared ASCII text helpers
 ```

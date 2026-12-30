@@ -59,15 +59,6 @@ pub enum AuthType {
     ApiKey,
 }
 
-pub fn auth_type_to_str(a: AuthType) -> str {
-    match a {
-        .None => "none",
-        .Oauth => "oauth",
-        .CookieVault => "cookie_vault",
-        .ApiKey => "api_key",
-    }
-}
-
 pub fn parse_auth_type(raw: str) -> AuthType fails { yaweb.utils.error.YawebError } {
     match raw {
         "none" => .None,
@@ -85,14 +76,6 @@ pub enum SiteStatus {
     Paused,
 }
 
-pub fn site_status_to_str(s: SiteStatus) -> str {
-    match s {
-        .Active => "active",
-        .Degraded => "degraded",
-        .Paused => "paused",
-    }
-}
-
 pub fn parse_site_status(raw: str) -> SiteStatus fails { yaweb.utils.error.YawebError } {
     match raw {
         "active" => .Active,
@@ -102,32 +85,177 @@ pub fn parse_site_status(raw: str) -> SiteStatus fails { yaweb.utils.error.Yaweb
     }
 }
 
+/// Ordered request complexity tiers from fastest direct cURL/HTTP (1) to authenticated browser (5).
 @derive(Copy, Eq)
-pub enum ExecutionMode {
-    Api,
-    Browser,
+pub enum FetchLevel {
+    HttpPublic,
+    HttpCookie,
+    HttpAuth,
+    BrowserPublic,
+    BrowserAuth,
 }
 
-pub fn execution_mode_to_str(m: ExecutionMode) -> str {
-    match m {
-        .Api => "api",
-        .Browser => "browser",
+pub fn fetch_level_to_str(lvl: FetchLevel) -> str {
+    match lvl {
+        .HttpPublic => "http_public",
+        .HttpCookie => "http_cookie",
+        .HttpAuth => "http_auth",
+        .BrowserPublic => "browser_public",
+        .BrowserAuth => "browser_auth",
     }
+}
+
+pub fn fetch_level_rank(lvl: FetchLevel) -> i64 {
+    match lvl {
+        .HttpPublic => 1i64,
+        .HttpCookie => 2i64,
+        .HttpAuth => 3i64,
+        .BrowserPublic => 4i64,
+        .BrowserAuth => 5i64,
+    }
+}
+
+pub fn parse_fetch_level(raw: str) -> FetchLevel fails { yaweb.utils.error.YawebError } {
+    match raw {
+        "http_public" => .HttpPublic,
+        "http_cookie" => .HttpCookie,
+        "http_auth" => .HttpAuth,
+        "browser_public" => .BrowserPublic,
+        "browser_auth" => .BrowserAuth,
+        _ => fail yaweb.utils.error.manifest_validation_error("Invalid fetch_level: $raw"),
+    }
+}
+
+pub fn compute_fetch_level(
+    needs_browser: bool,
+    needs_cookie: bool,
+    needs_authorization: bool,
+) -> FetchLevel {
+    if needs_browser {
+        if needs_cookie || needs_authorization {
+            return .BrowserAuth
+        }
+        return .BrowserPublic
+    }
+    if needs_authorization {
+        return .HttpAuth
+    }
+    if needs_cookie {
+        return .HttpCookie
+    }
+    .HttpPublic
+}
+
+pub struct RequestProfile {
+    pub fetch_level: FetchLevel = .HttpPublic,
+    pub needs_browser: bool = false,
+    pub needs_cookie: bool = false,
+    pub needs_authorization: bool = false,
+    pub auth_header_name: Option<str> = .None,
+    pub auth_scheme: Option<str> = .None,
+    pub cookie_names_json: str = "[]",
+    pub curl_viable: bool = true,
+    pub preferred_executor: str = "http",
+    pub browser_reason: Option<str> = .None,
 }
 
 pub struct ActionManifest {
     pub id: str,
     pub site_id: str,
+    pub route_template_id: Option<str> = .None,
     pub action_name: str,
     pub version: i64,
     pub side_effect: SideEffect,
-    pub requires_auth: bool,
+    pub requires_auth: bool = false,
+    pub fetch_level: FetchLevel = .HttpPublic,
+    pub needs_browser: bool = false,
+    pub needs_cookie: bool = false,
+    pub needs_authorization: bool = false,
+    pub auth_header_name: Option<str> = .None,
+    pub auth_scheme: Option<str> = .None,
+    pub cookie_names_json: str = "[]",
+    pub curl_viable: bool = true,
+    pub preferred_executor: str = "http",
+    pub browser_reason: Option<str> = .None,
     pub status: ManifestStatus,
     pub input_schema_json: str,
     pub execution_plan_json: str,
     pub verify_rules_json: str,
     pub drift_score: f64,
     pub created_at: str,
+}
+
+pub fn normalize_manifest_request_profile(m: ActionManifest) -> ActionManifest {
+    let plan_kind = execution_plan_kind(m)
+    let is_browser_plan = plan_kind == "playwright" || plan_kind == "browser"
+
+    let needs_browser = m.needs_browser || is_browser_plan
+    let curl_viable = if is_browser_plan { false } else if needs_browser { m.curl_viable } else { true }
+    let preferred_executor = if needs_browser && !curl_viable { "browser" } else if m.preferred_executor == "browser" && needs_browser { "browser" } else { "http" }
+
+    let needs_cookie = m.needs_cookie || m.fetch_level == .HttpCookie
+    let needs_authorization = m.needs_authorization || m.fetch_level == .HttpAuth
+    if m.requires_auth && !needs_cookie && !needs_authorization {
+        needs_authorization = true
+    }
+    let requires_auth = m.requires_auth || needs_cookie || needs_authorization
+    let fetch_level = compute_fetch_level(needs_browser, needs_cookie, needs_authorization)
+    let browser_reason: Option<str> = match m.browser_reason {
+        .Some(r) => Option.Some(r.clone()),
+        .None => if is_browser_plan { Option.Some("browser_only_plan") } else { Option.None },
+    }
+    let cookie_names_json = if m.cookie_names_json.trim().is_empty() { "[]" } else { m.cookie_names_json.clone() }
+
+    ActionManifest {
+        id: m.id.clone(),
+        site_id: m.site_id.clone(),
+        route_template_id: m.route_template_id.clone(),
+        action_name: m.action_name.clone(),
+        version: m.version,
+        side_effect: m.side_effect,
+        requires_auth: requires_auth,
+        fetch_level: fetch_level,
+        needs_browser: needs_browser,
+        needs_cookie: needs_cookie,
+        needs_authorization: needs_authorization,
+        auth_header_name: m.auth_header_name.clone(),
+        auth_scheme: m.auth_scheme.clone(),
+        cookie_names_json: cookie_names_json,
+        curl_viable: curl_viable,
+        preferred_executor: preferred_executor,
+        browser_reason: browser_reason,
+        status: m.status,
+        input_schema_json: m.input_schema_json.clone(),
+        execution_plan_json: m.execution_plan_json.clone(),
+        verify_rules_json: m.verify_rules_json.clone(),
+        drift_score: m.drift_score,
+        created_at: m.created_at.clone(),
+    }
+}
+
+pub fn parse_cookie_header_names(cookie_header: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let parts = cookie_header.split(";")
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        let eq = seg.find("=") catch { _ => continue }
+        let name = seg[0u64..eq].trim()
+        if !name.is_empty() && !seen.contains(name) {
+            let _ = seen.insert(name.clone())
+            out.push(name)
+        }
+    }
+    out
+}
+
+pub fn encode_string_list_json(items: Vec<str>) -> str {
+    let vals: Vec<std.json.Value> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        vals.push(std.json.Value.Str { value: items[i].clone() })
+    }
+    (std.json.Value.List { items: vals.items }).encode()
 }
 
 pub fn is_valid_action_name(name: str) -> bool {
@@ -431,6 +559,16 @@ pub fn validate_manifest(m: ActionManifest) fails { yaweb.utils.error.YawebError
         _ => fail yaweb.utils.error.manifest_validation_error("verify_rules is not valid JSON")
     }
     validate_verify_rules_value(rules_val)?
+
+    if m.preferred_executor != "http" && m.preferred_executor != "browser" {
+        fail yaweb.utils.error.manifest_validation_error("preferred_executor must be 'http' or 'browser'")
+    }
+    let cn_val = std.json.Value.parse(m.cookie_names_json) catch {
+        _ => fail yaweb.utils.error.manifest_validation_error("cookie_names must be valid JSON array")
+    }
+    if !cn_val.is_array() {
+        fail yaweb.utils.error.manifest_validation_error("cookie_names must be a JSON array")
+    }
 }
 
 pub fn execution_plan_kind(m: ActionManifest) -> str {
@@ -639,10 +777,37 @@ pub fn manifest_to_json(m: ActionManifest) -> std.json.Value {
     let o = std.json.object()
     o.push("id", std.json.Value.Str { value: m.id.clone() })
     o.push("site_id", std.json.Value.Str { value: m.site_id.clone() })
+    match m.route_template_id {
+        .Some(rid) => o.push("route_template_id", std.json.Value.Str { value: rid.clone() }),
+        .None => o.push("route_template_id", std.json.Value.Null),
+    }
     o.push("action_name", std.json.Value.Str { value: m.action_name.clone() })
     o.push("version", std.json.Value.from_i64(m.version))
     o.push("side_effect", std.json.Value.Str { value: side_effect_to_str(m.side_effect) })
     o.push("requires_auth", std.json.Value.Bool { value: m.requires_auth })
+    o.push("fetch_level", std.json.Value.Str { value: fetch_level_to_str(m.fetch_level) })
+    o.push("fetch_level_rank", std.json.Value.from_i64(fetch_level_rank(m.fetch_level)))
+    o.push("needs_browser", std.json.Value.Bool { value: m.needs_browser })
+    o.push("needs_cookie", std.json.Value.Bool { value: m.needs_cookie })
+    o.push("needs_authorization", std.json.Value.Bool { value: m.needs_authorization })
+    match m.auth_header_name {
+        .Some(h) => o.push("auth_header_name", std.json.Value.Str { value: h.clone() }),
+        .None => o.push("auth_header_name", std.json.Value.Null),
+    }
+    match m.auth_scheme {
+        .Some(s) => o.push("auth_scheme", std.json.Value.Str { value: s.clone() }),
+        .None => o.push("auth_scheme", std.json.Value.Null),
+    }
+    let cookie_names_v = std.json.Value.parse(m.cookie_names_json) catch {
+        _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null }
+    }
+    o.push("cookie_names", cookie_names_v)
+    o.push("curl_viable", std.json.Value.Bool { value: m.curl_viable })
+    o.push("preferred_executor", std.json.Value.Str { value: m.preferred_executor.clone() })
+    match m.browser_reason {
+        .Some(br) => o.push("browser_reason", std.json.Value.Str { value: br.clone() }),
+        .None => o.push("browser_reason", std.json.Value.Null),
+    }
     o.push("status", std.json.Value.Str { value: manifest_status_to_str(m.status) })
     let input_v = std.json.Value.parse(m.input_schema_json) catch { _ => std.json.object().finish() }
     let plan_v = std.json.Value.parse(m.execution_plan_json) catch { _ => std.json.object().finish() }

@@ -1,0 +1,562 @@
+namespace yaweb.service.indexer.prober
+
+pub struct RouteProbeResult {
+    pub route_id: str,
+    pub pattern: str,
+    pub sample_url: str,
+    pub http_method: str,
+    pub probed: bool,
+    pub http_status: Option<i64>,
+    pub fetch_level: yaweb.lib.manifest_schema.FetchLevel,
+    pub needs_browser: bool,
+    pub needs_cookie: bool,
+    pub needs_authorization: bool,
+    pub curl_viable: bool,
+    pub auth_header_name: Option<str>,
+    pub auth_scheme: Option<str>,
+    pub cookie_names_json: str,
+    pub browser_reason: Option<str>,
+    pub used_stored_credentials: bool,
+    pub note: str,
+}
+
+pub struct SiteProbeSummary {
+    pub site_id: str,
+    pub domain: str,
+    pub probed_at: str,
+    pub total_routes: u64,
+    pub curl_viable_count: u64,
+    pub browser_required_count: u64,
+    pub auth_required_count: u64,
+    pub routes: Vec<RouteProbeResult>,
+}
+
+priv fn parse_www_auth_scheme(hdr: str) -> str {
+    let trimmed = hdr.trim()
+    if trimmed.is_empty() { return "" }
+    let sp = trimmed.find(" ") catch { _ => trimmed.len() }
+    if sp > 0u64 { trimmed[0u64..sp].clone() } else { trimmed }
+}
+
+priv fn extract_set_cookie_names(set_cookies: Vec<str>, existing_json: str) -> str {
+    let names: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+
+    let existing = std.json.Value.parse(existing_json) catch { _ => std.json.Value.Null }
+    if existing.is_array() {
+        for i in 0..existing.len() {
+            let item = existing.at(i) catch { _ => std.json.Value.Null }
+            if item.as_str() is .Some(n) && !n.is_empty() && !seen.contains(n) {
+                let _ = seen.insert(n.clone())
+                names.push(n)
+            }
+        }
+    }
+
+    for i in 0..set_cookies.len() {
+        let sc = set_cookies[i]
+        let semi = sc.find(";") catch { _ => sc.len() }
+        let pair = sc[0u64..semi].trim()
+        let eq = pair.find("=") catch { _ => pair.len() }
+        if eq < pair.len() {
+            let cname = pair[0u64..eq].trim()
+            if !cname.is_empty() && !seen.contains(cname) {
+                let _ = seen.insert(cname.clone())
+                names.push(cname)
+            }
+        }
+    }
+
+    yaweb.lib.manifest_schema.encode_string_list_json(names)
+}
+
+priv fn is_login_redirect_url(loc: str) -> bool {
+    let low = yaweb.utils.text.ascii_lower(loc)
+    low.contains("/login")
+        || low.contains("/signin")
+        || low.contains("/sign-in")
+        || low.contains("/auth/")
+        || low.contains("/oauth")
+        || low.contains("/sso")
+}
+
+priv fn is_anti_bot_body(low_body: str) -> bool {
+    low_body.contains("just a moment")
+        || low_body.contains("cf-browser-verification")
+        || low_body.contains("cloudflare") && low_body.contains("ray id")
+        || low_body.contains("enable javascript and cookies to continue")
+        || low_body.contains("checking your browser")
+        || low_body.contains("perimeterx")
+        || low_body.contains("datadome")
+}
+
+priv fn is_spa_shell_html(content_type: str, body: str) -> bool {
+    let low_ct = yaweb.utils.text.ascii_lower(content_type)
+    if !low_ct.contains("text/html") && !low_ct.contains("xhtml") {
+        return false
+    }
+    let low = yaweb.utils.text.ascii_lower(body)
+    if low.contains("data-yaweb-spa=\"true\"") {
+        return true
+    }
+    let has_shell_root = low.contains("<div id=\"app\"")
+        || low.contains("<div id=\"root\"")
+        || low.contains("<div id=\"__next\"")
+        || low.contains("enable javascript to run")
+    let has_script = low.contains("<script")
+    let is_compact = body.len() < 4096u64
+    let looks_loading = low.contains("loading...") || low.contains("noscript") || low.contains("enable javascript")
+    has_shell_root && has_script && is_compact && looks_loading
+}
+
+/// Pure classifier mapping an unauthenticated HTTP probe outcome to a RequestProfile.
+pub fn classify_unauth_probe_response(
+    status: u64,
+    content_type: str,
+    www_authenticate: str,
+    location: str,
+    set_cookies: Vec<str>,
+    body_text: str,
+    existing_cookie_names_json: str,
+) -> (yaweb.lib.manifest_schema.RequestProfile, str) {
+    let low_body = yaweb.utils.text.ascii_lower(body_text)
+    let cookie_names_json = extract_set_cookie_names(set_cookies, existing_cookie_names_json)
+
+    // 1. Explicit 401 Unauthorized -> check WWW-Authenticate vs Cookie challenge
+    if status == 401u64 {
+        let www = www_authenticate.trim()
+        let cookie_hint = low_body.contains("cookie") || low_body.contains("session")
+        if !www.is_empty() {
+            let scheme = parse_www_auth_scheme(www)
+            let sch_opt: Option<str> = if scheme.is_empty() { Option.Some("Bearer") } else { Option.Some(scheme) }
+            let prof = yaweb.lib.manifest_schema.RequestProfile {
+                fetch_level: .HttpAuth,
+                needs_browser: false,
+                needs_cookie: false,
+                needs_authorization: true,
+                auth_header_name: Option.Some("Authorization"),
+                auth_scheme: sch_opt,
+                cookie_names_json: cookie_names_json,
+                curl_viable: true,
+                preferred_executor: "http",
+                browser_reason: Option.None,
+            }
+            return (prof, "HTTP 401 with WWW-Authenticate; fast HTTP viable once Authorization header is obtained via Auth MCP")
+        }
+        if cookie_hint {
+            let prof = yaweb.lib.manifest_schema.RequestProfile {
+                fetch_level: .HttpCookie,
+                needs_browser: false,
+                needs_cookie: true,
+                needs_authorization: false,
+                auth_header_name: Option.Some("Cookie"),
+                auth_scheme: Option.Some("Cookie"),
+                cookie_names_json: cookie_names_json,
+                curl_viable: true,
+                preferred_executor: "http",
+                browser_reason: Option.None,
+            }
+            return (prof, "HTTP 401 requiring session Cookie; fast HTTP viable once Cookie is obtained via Auth MCP")
+        }
+        let prof = yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .HttpAuth,
+            needs_browser: false,
+            needs_cookie: false,
+            needs_authorization: true,
+            auth_header_name: Option.Some("Authorization"),
+            auth_scheme: Option.Some("Bearer"),
+            cookie_names_json: cookie_names_json,
+            curl_viable: true,
+            preferred_executor: "http",
+            browser_reason: Option.None,
+        }
+        return (prof, "HTTP 401 Unauthorized; obtain Authorization/Cookie via Auth MCP")
+    }
+
+    // 2. Redirect to login -> requires session cookie
+    if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) && is_login_redirect_url(location) {
+        let prof = yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .HttpCookie,
+            needs_browser: false,
+            needs_cookie: true,
+            needs_authorization: false,
+            auth_header_name: Option.Some("Cookie"),
+            auth_scheme: Option.Some("Cookie"),
+            cookie_names_json: cookie_names_json,
+            curl_viable: true,
+            preferred_executor: "http",
+            browser_reason: Option.None,
+        }
+        return (prof, "Redirected to login ($location); requires site session Cookie")
+    }
+
+    // 3. 403 / 503 -> distinguish anti-bot browser wall from auth gate
+    if status == 403u64 || status == 503u64 {
+        if is_anti_bot_body(low_body) {
+            let prof = yaweb.lib.manifest_schema.RequestProfile {
+                fetch_level: .BrowserPublic,
+                needs_browser: true,
+                needs_cookie: false,
+                needs_authorization: false,
+                auth_header_name: Option.None,
+                auth_scheme: Option.None,
+                cookie_names_json: cookie_names_json,
+                curl_viable: false,
+                preferred_executor: "browser",
+                browser_reason: Option.Some("anti_bot_challenge"),
+            }
+            return (prof, "HTTP $status anti-bot/JS challenge detected; requires blood-browser")
+        }
+        if !www_authenticate.trim().is_empty() || low_body.contains("token") || low_body.contains("api key") || low_body.contains("unauthorized") {
+            let prof = yaweb.lib.manifest_schema.RequestProfile {
+                fetch_level: .HttpAuth,
+                needs_browser: false,
+                needs_cookie: false,
+                needs_authorization: true,
+                auth_header_name: Option.Some("Authorization"),
+                auth_scheme: Option.Some("Bearer"),
+                cookie_names_json: cookie_names_json,
+                curl_viable: true,
+                preferred_executor: "http",
+                browser_reason: Option.None,
+            }
+            return (prof, "HTTP $status authorization required")
+        }
+        let prof = yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .BrowserPublic,
+            needs_browser: true,
+            needs_cookie: false,
+            needs_authorization: false,
+            auth_header_name: Option.None,
+            auth_scheme: Option.None,
+            cookie_names_json: cookie_names_json,
+            curl_viable: false,
+            preferred_executor: "browser",
+            browser_reason: Option.Some("http_403_blocked"),
+        }
+        return (prof, "HTTP $status blocked direct curl; browser fallback required")
+    }
+
+    // 4. 2xx response -> check whether SPA JS hydration is required vs direct HTTP/cURL viable
+    if status >= 200u64 && status < 300u64 {
+        if is_spa_shell_html(content_type, body_text) {
+            let prof = yaweb.lib.manifest_schema.RequestProfile {
+                fetch_level: .BrowserPublic,
+                needs_browser: true,
+                needs_cookie: false,
+                needs_authorization: false,
+                auth_header_name: Option.None,
+                auth_scheme: Option.None,
+                cookie_names_json: cookie_names_json,
+                curl_viable: false,
+                preferred_executor: "browser",
+                browser_reason: Option.Some("spa_js_render"),
+            }
+            return (prof, "HTTP 200 returned client-side SPA shell; requires blood-browser to render data")
+        }
+        let prof = yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .HttpPublic,
+            needs_browser: false,
+            needs_cookie: false,
+            needs_authorization: false,
+            auth_header_name: Option.None,
+            auth_scheme: Option.None,
+            cookie_names_json: cookie_names_json,
+            curl_viable: true,
+            preferred_executor: "http",
+            browser_reason: Option.None,
+        }
+        return (prof, "HTTP $status direct cURL/HTTP fast-path verified")
+    }
+
+    // Fallback for other status codes (404, 405, 5xx)
+    let prof = yaweb.lib.manifest_schema.RequestProfile {
+        fetch_level: .HttpPublic,
+        needs_browser: false,
+        needs_cookie: false,
+        needs_authorization: false,
+        auth_header_name: Option.None,
+        auth_scheme: Option.None,
+        cookie_names_json: cookie_names_json,
+        curl_viable: true,
+        preferred_executor: "http",
+        browser_reason: Option.None,
+    }
+    (prof, "HTTP $status observed during fast-path probe")
+}
+
+pub fn probe_route(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site: yaweb.db.schema.sites.SiteRow,
+    route: yaweb.db.schema.route_templates.RouteTemplateRow,
+    vault_key: str,
+    timeout_ms: u64 = 10000u64,
+) -> RouteProbeResult needs { std.sys.Fs, std.sys.Clock, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    // Avoid sending mutating POST/PUT/PATCH/DELETE during passive probe
+    if route.http_method != "GET" && route.http_method != "HEAD" {
+        return RouteProbeResult {
+            route_id: route.id.clone(),
+            pattern: route.pattern.clone(),
+            sample_url: route.sample_url.clone(),
+            http_method: route.http_method.clone(),
+            probed: false,
+            http_status: route.http_probe_status,
+            fetch_level: route.fetch_level,
+            needs_browser: route.needs_browser,
+            needs_cookie: route.needs_cookie,
+            needs_authorization: route.needs_authorization,
+            curl_viable: route.curl_viable,
+            auth_header_name: route.auth_header_name.clone(),
+            auth_scheme: route.auth_scheme.clone(),
+            cookie_names_json: route.cookie_names_json.clone(),
+            browser_reason: route.browser_reason.clone(),
+            used_stored_credentials: false,
+            note: "Skipped live probe for mutating ${route.http_method} route; preserved indexed profile",
+        }
+    }
+
+    let plan = std.json.object()
+    plan.push("kind", std.json.Value.Str { value: "http" })
+    plan.push("method", std.json.Value.Str { value: route.http_method.clone() })
+    plan.push("url", std.json.Value.Str { value: route.sample_url.clone() })
+    let hdrs = std.json.object()
+    hdrs.push("Accept", std.json.Value.Str { value: "application/json, text/html;q=0.9, */*;q=0.8" })
+    plan.push("headers", hdrs.finish())
+    plan.push("timeoutMs", std.json.Value.from_u64(timeout_ms))
+    let plan_val = plan.finish()
+
+    let empty_in = std.json.object().finish()
+    let unauth_res = yaweb.service.runner.http_executor.execute_http_plan(
+        plan_val.clone(),
+        empty_in.clone(),
+        Option.None,
+        vault_key,
+        timeout_ms,
+    )
+
+    let Some(st_u64) = unauth_res.status else {
+        let err_note = unauth_res.error ?? "Direct HTTP probe failed to connect"
+        return RouteProbeResult {
+            route_id: route.id.clone(),
+            pattern: route.pattern.clone(),
+            sample_url: route.sample_url.clone(),
+            http_method: route.http_method.clone(),
+            probed: false,
+            http_status: route.http_probe_status,
+            fetch_level: route.fetch_level,
+            needs_browser: route.needs_browser,
+            needs_cookie: route.needs_cookie,
+            needs_authorization: route.needs_authorization,
+            curl_viable: route.curl_viable,
+            auth_header_name: route.auth_header_name.clone(),
+            auth_scheme: route.auth_scheme.clone(),
+            cookie_names_json: route.cookie_names_json.clone(),
+            browser_reason: route.browser_reason.clone(),
+            used_stored_credentials: false,
+            note: err_note,
+        }
+    }
+
+    let (profile, note) = classify_unauth_probe_response(
+        st_u64,
+        unauth_res.content_type,
+        unauth_res.www_authenticate,
+        unauth_res.location,
+        unauth_res.set_cookies,
+        unauth_res.text,
+        route.cookie_names_json,
+    )
+
+    // Preserve explicit cookie names / browser auth hints if route was already marked browser_auth
+    if route.needs_browser && (profile.needs_cookie || profile.needs_authorization) {
+        profile.needs_browser = true
+        profile.curl_viable = false
+        profile.preferred_executor = "browser"
+        profile.fetch_level = yaweb.lib.manifest_schema.compute_fetch_level(true, profile.needs_cookie, profile.needs_authorization)
+    }
+
+    let used_stored = false
+    let final_status = st_u64.to_i64()
+
+    // If unauthenticated probe hit 401/403/redirect, verify fast-path HTTP using stored vault credentials if present!
+    if profile.needs_cookie || profile.needs_authorization {
+        let resolved = yaweb.service.runner.action_runner.resolve_site_credentials(
+            mut handle,
+            site.id,
+            Option.None,
+            vault_key,
+        )
+        if resolved.creds is .Some(_) {
+            let auth_res = yaweb.service.runner.http_executor.execute_http_plan(
+                plan_val,
+                empty_in,
+                resolved.creds,
+                vault_key,
+                timeout_ms,
+            )
+            if auth_res.status is .Some(auth_st) && auth_st >= 200u64 && auth_st < 300u64 {
+                used_stored = true
+                final_status = auth_st.to_i64()
+                if is_spa_shell_html(auth_res.content_type, auth_res.text) {
+                    profile.needs_browser = true
+                    profile.curl_viable = false
+                    profile.preferred_executor = "browser"
+                    profile.browser_reason = Option.Some("spa_js_render")
+                    profile.fetch_level = yaweb.lib.manifest_schema.compute_fetch_level(true, profile.needs_cookie, profile.needs_authorization)
+                    note = "Authenticated HTTP returned SPA shell; browser + auth required"
+                } else {
+                    profile.needs_browser = false
+                    profile.curl_viable = true
+                    profile.preferred_executor = "http"
+                    profile.browser_reason = Option.None
+                    profile.fetch_level = yaweb.lib.manifest_schema.compute_fetch_level(false, profile.needs_cookie, profile.needs_authorization)
+                    note = "Verified fast direct HTTP ($auth_st) using stored site credentials"
+                }
+                for ci in 0..resolved.used_vault_ids.len() {
+                    yaweb.db.queries.touch_site_credential_verified(mut handle, resolved.used_vault_ids[ci])
+                }
+            }
+        }
+    }
+
+    let _ = yaweb.db.queries.update_route_template_probe(
+        mut handle,
+        route.id,
+        profile,
+        Option.Some(final_status),
+    )?
+
+    // Sync any action_manifests linked to this route_template
+    let site_manifests = yaweb.db.queries.list_manifests_by_site(mut handle, site.id) catch { _ => Vec.new() }
+    for mi in 0..site_manifests.len() {
+        let m = site_manifests[mi]
+        let linked = match m.route_template_id {
+            .Some(rid) => rid == route.id,
+            .None => false,
+        }
+        if linked {
+            let plan_kind = yaweb.lib.manifest_schema.execution_plan_kind(m)
+            if plan_kind == "http" {
+                let _ = yaweb.db.queries.update_manifest_request_profile(mut handle, m.id, profile) catch { _ => m }
+            }
+        }
+    }
+
+    RouteProbeResult {
+        route_id: route.id.clone(),
+        pattern: route.pattern.clone(),
+        sample_url: route.sample_url.clone(),
+        http_method: route.http_method.clone(),
+        probed: true,
+        http_status: Option.Some(final_status),
+        fetch_level: profile.fetch_level,
+        needs_browser: profile.needs_browser,
+        needs_cookie: profile.needs_cookie,
+        needs_authorization: profile.needs_authorization,
+        curl_viable: profile.curl_viable,
+        auth_header_name: profile.auth_header_name,
+        auth_scheme: profile.auth_scheme,
+        cookie_names_json: profile.cookie_names_json,
+        browser_reason: profile.browser_reason,
+        used_stored_credentials: used_stored,
+        note: note,
+    }
+}
+
+pub fn probe_site(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id: str,
+    vault_key: str,
+    timeout_ms: u64 = 10000u64,
+) -> SiteProbeSummary needs { std.sys.Fs, std.sys.Clock, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.indexer.prober", "probe_site", "src/service/indexer/prober.blood", "indexer")
+    let mon_ok = false
+    let mon_detail = site_id.clone()
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.indexer.prober", "probe_site", "src/service/indexer/prober.blood", "indexer", mon_start, mon_ok, mon_detail)
+    }
+    let .Some(site) = yaweb.db.queries.get_site_by_id(mut handle, site_id)? else {
+        fail yaweb.utils.error.manifest_not_found_error("Site '$site_id' not found")
+    }
+    mon_detail = site.domain.clone()
+    let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, site.id)?
+    let results: Vec<RouteProbeResult> = Vec.with_capacity(routes.len())
+    let curl_count: u64 = 0u64
+    let browser_count: u64 = 0u64
+    let auth_count: u64 = 0u64
+
+    for i in 0..routes.len() {
+        let r = probe_route(mut handle, site, routes[i], vault_key, timeout_ms)?
+        if r.curl_viable { curl_count += 1u64 }
+        if r.needs_browser { browser_count += 1u64 }
+        if r.needs_cookie || r.needs_authorization { auth_count += 1u64 }
+        results.push(move r)
+    }
+
+    mon_ok = true
+    SiteProbeSummary {
+        site_id: site.id.clone(),
+        domain: site.domain.clone(),
+        probed_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        total_routes: results.len(),
+        curl_viable_count: curl_count,
+        browser_required_count: browser_count,
+        auth_required_count: auth_count,
+        routes: move results,
+    }
+}
+
+pub fn route_probe_result_to_json(r: RouteProbeResult) -> std.json.Value {
+    let o = std.json.object()
+    o.push("routeId", std.json.Value.Str { value: r.route_id.clone() })
+    o.push("pattern", std.json.Value.Str { value: r.pattern.clone() })
+    o.push("sampleUrl", std.json.Value.Str { value: r.sample_url.clone() })
+    o.push("httpMethod", std.json.Value.Str { value: r.http_method.clone() })
+    o.push("probed", std.json.Value.Bool { value: r.probed })
+    match r.http_status {
+        .Some(st) => o.push("httpStatus", std.json.Value.from_i64(st)),
+        .None => o.push("httpStatus", std.json.Value.Null),
+    }
+    o.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(r.fetch_level) })
+    o.push("fetchLevelRank", std.json.Value.from_i64(yaweb.lib.manifest_schema.fetch_level_rank(r.fetch_level)))
+    o.push("needsBrowser", std.json.Value.Bool { value: r.needs_browser })
+    o.push("needsCookie", std.json.Value.Bool { value: r.needs_cookie })
+    o.push("needsAuthorization", std.json.Value.Bool { value: r.needs_authorization })
+    o.push("curlViable", std.json.Value.Bool { value: r.curl_viable })
+    match r.auth_header_name {
+        .Some(h) => o.push("authHeaderName", std.json.Value.Str { value: h.clone() }),
+        .None => o.push("authHeaderName", std.json.Value.Null),
+    }
+    match r.auth_scheme {
+        .Some(s) => o.push("authScheme", std.json.Value.Str { value: s.clone() }),
+        .None => o.push("authScheme", std.json.Value.Null),
+    }
+    let cn = std.json.Value.parse(r.cookie_names_json) catch {
+        _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null }
+    }
+    o.push("cookieNames", cn)
+    match r.browser_reason {
+        .Some(br) => o.push("browserReason", std.json.Value.Str { value: br.clone() }),
+        .None => o.push("browserReason", std.json.Value.Null),
+    }
+    o.push("usedStoredCredentials", std.json.Value.Bool { value: r.used_stored_credentials })
+    o.push("note", std.json.Value.Str { value: r.note.clone() })
+    o.finish()
+}
+
+pub fn site_probe_summary_to_json(s: SiteProbeSummary) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(s.routes.len())
+    for i in 0..s.routes.len() {
+        items.push(route_probe_result_to_json(s.routes[i]))
+    }
+    let o = std.json.object()
+    o.push("siteId", std.json.Value.Str { value: s.site_id.clone() })
+    o.push("domain", std.json.Value.Str { value: s.domain.clone() })
+    o.push("probedAt", std.json.Value.Str { value: s.probed_at.clone() })
+    o.push("totalRoutes", std.json.Value.from_u64(s.total_routes))
+    o.push("curlViableCount", std.json.Value.from_u64(s.curl_viable_count))
+    o.push("browserRequiredCount", std.json.Value.from_u64(s.browser_required_count))
+    o.push("authRequiredCount", std.json.Value.from_u64(s.auth_required_count))
+    o.push("routes", std.json.Value.List { items: items.items })
+    o.finish()
+}

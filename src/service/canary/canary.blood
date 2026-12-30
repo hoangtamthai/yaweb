@@ -57,7 +57,12 @@ pub fn run_canary_checks(
     window_size: i64 = 10i64,
     degraded_threshold: f64 = 50.0,
     use_temp_copy: bool = true,
-) -> CanarySummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+) -> CanarySummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.canary.canary", "run_canary_checks", "src/service/canary/canary.blood", "canary")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.canary.canary", "run_canary_checks", "src/service/canary/canary.blood", "canary", mon_start, mon_ok, "")
+    }
     let logger = yaweb.utils.logger.new("CANARY")
 
     let targets = yaweb.db.queries.list_read_only_manifests_with_site(mut target_handle, include_drafts)?
@@ -144,6 +149,7 @@ pub fn run_canary_checks(
         if reports[i].passed { passed_count += 1u64 }
     }
 
+    mon_ok = true
     CanarySummary {
         checked_at: std.time.format_rfc3339(std.sys.Clock.wall()),
         used_temp_copy: can_copy,
@@ -195,28 +201,31 @@ priv fn finalize_canary_record(
     }
 }
 
-priv fn run_single_target(
-    mut exec_handle: yaweb.db.client.DatabaseHandle,
-    mut target_handle: yaweb.db.client.DatabaseHandle,
-    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+priv fn build_canary_request(
     manifest: yaweb.lib.manifest_schema.ActionManifest,
-    site: yaweb.db.schema.sites.SiteRow,
     include_drafts: bool,
-    window_size: i64,
-    logger: yaweb.utils.logger.Logger,
-) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+) -> yaweb.service.runner.action_runner.ExecuteActionRequest {
     let default_input = yaweb.lib.manifest_schema.extract_default_input(manifest.input_schema_json)
-    let req = yaweb.service.runner.action_runner.ExecuteActionRequest {
+    yaweb.service.runner.action_runner.ExecuteActionRequest {
         manifest_id: manifest.id.clone(),
         input: default_input,
         actor_id: "canary-worker",
         allow_unpublished: include_drafts,
     }
-    let exec_out = try { yaweb.service.runner.action_runner.execute_action(mut exec_handle, runner_cfg, req)? }
-    match exec_out {
+}
+
+priv fn record_canary_outcome(
+    mut target_handle: yaweb.db.client.DatabaseHandle,
+    manifest: yaweb.lib.manifest_schema.ActionManifest,
+    site: yaweb.db.schema.sites.SiteRow,
+    move exec_out: Result<yaweb.service.runner.action_runner.ExecutionResult, yaweb.utils.error.YawebError>,
+    window_size: i64,
+    logger: yaweb.utils.logger.Logger,
+) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { yaweb.utils.error.YawebError } {
+    match move exec_out {
         .Ok(res) => {
             let passed = res.verified && res.error_message is .None
-            let reason: Option<str> = if passed { Option.None } else { Option.Some(res.error_message ?? "Verification rules failed") }
+            let reason: Option<str> = if passed { Option.None } else { Option.Some((res.error_message ?? "Verification rules failed").clone()) }
             let diff_obj = std.json.object()
             diff_obj.push("executionMode", std.json.Value.Str { value: res.execution_mode })
             diff_obj.push("verifyDetails", res.verify_details)
@@ -230,6 +239,21 @@ priv fn run_single_target(
     }
 }
 
+priv fn run_single_target(
+    mut exec_handle: yaweb.db.client.DatabaseHandle,
+    mut target_handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    manifest: yaweb.lib.manifest_schema.ActionManifest,
+    site: yaweb.db.schema.sites.SiteRow,
+    include_drafts: bool,
+    window_size: i64,
+    logger: yaweb.utils.logger.Logger,
+) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let req = build_canary_request(manifest, include_drafts)
+    let exec_out = try { yaweb.service.runner.action_runner.execute_action(mut exec_handle, runner_cfg, req)? }
+    record_canary_outcome(mut target_handle, manifest, site, move exec_out, window_size, logger)?
+}
+
 priv fn run_single_target_inplace(
     mut handle: yaweb.db.client.DatabaseHandle,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
@@ -238,28 +262,8 @@ priv fn run_single_target_inplace(
     include_drafts: bool,
     window_size: i64,
     logger: yaweb.utils.logger.Logger,
-) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
-    let default_input = yaweb.lib.manifest_schema.extract_default_input(manifest.input_schema_json)
-    let req = yaweb.service.runner.action_runner.ExecuteActionRequest {
-        manifest_id: manifest.id.clone(),
-        input: default_input,
-        actor_id: "canary-worker",
-        allow_unpublished: include_drafts,
-    }
+) -> CanaryCheckReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let req = build_canary_request(manifest, include_drafts)
     let exec_out = try { yaweb.service.runner.action_runner.execute_action(mut handle, runner_cfg, req)? }
-    match exec_out {
-        .Ok(res) => {
-            let passed = res.verified && res.error_message is .None
-            let reason: Option<str> = if passed { Option.None } else { Option.Some(res.error_message ?? "Verification rules failed") }
-            let diff_obj = std.json.object()
-            diff_obj.push("executionMode", std.json.Value.Str { value: res.execution_mode })
-            diff_obj.push("verifyDetails", res.verify_details)
-            finalize_canary_record(mut handle, manifest, site, passed, res.duration_ms, reason, diff_obj.finish().encode(), window_size, logger)?
-        },
-        .Err(err) => {
-            let diff_obj = std.json.object()
-            diff_obj.push("error", std.json.Value.Str { value: err.message.clone() })
-            finalize_canary_record(mut handle, manifest, site, false, 0i64, .Some(err.message), diff_obj.finish().encode(), window_size, logger)?
-        },
-    }
+    record_canary_outcome(mut handle, manifest, site, move exec_out, window_size, logger)?
 }

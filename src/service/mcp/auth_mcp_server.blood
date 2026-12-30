@@ -1,0 +1,920 @@
+namespace yaweb.service.mcp.auth_mcp_server
+
+pub struct AuthMcpContext {
+    pub runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+}
+
+pub fn new_context(runner_cfg: yaweb.service.runner.action_runner.RunnerConfig) -> AuthMcpContext {
+    AuthMcpContext {
+        runner_cfg: runner_cfg.clone(),
+    }
+}
+
+priv fn err_json(code: str, msg: str) -> str {
+    let o = std.json.object()
+    o.push("error", std.json.Value.Str { value: code.clone() })
+    o.push("message", std.json.Value.Str { value: msg.clone() })
+    o.finish().encode()
+}
+
+priv fn build_auth_requirements_json(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    domain_filter: str = "",
+    only_missing: bool = false,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, yaweb.service.monitor.PerfMonitor } {
+    let sites = yaweb.db.queries.list_sites(mut handle) catch { _ => Vec.new() }
+    let filter_norm = yaweb.utils.text.ascii_lower(domain_filter.trim())
+    let site_items: Vec<std.json.Value> = Vec.new()
+
+    for i in 0..sites.len() {
+        let s = sites[i]
+        if !filter_norm.is_empty() && s.domain != filter_norm {
+            continue
+        }
+        let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let manifests = yaweb.db.queries.list_manifests_by_site(mut handle, s.id) catch { _ => Vec.new() }
+        let auth_st = yaweb.db.queries.get_site_auth_status(mut handle, s.id) catch {
+            _ => yaweb.db.queries.SiteAuthStatus {
+                has_active_cookie: false,
+                has_active_authorization: false,
+                has_active_api_key: false,
+                credentials: Vec.new(),
+            }
+        }
+
+        let site_needs_cookie = false
+        let site_needs_auth = false
+        let site_needs_browser = false
+        let route_vals: Vec<std.json.Value> = Vec.new()
+
+        for ri in 0..routes.len() {
+            let r = routes[ri]
+            if r.needs_cookie { site_needs_cookie = true }
+            if r.needs_authorization { site_needs_auth = true }
+            if r.needs_browser { site_needs_browser = true }
+
+            let cookie_ok = !r.needs_cookie || auth_st.has_active_cookie
+            let auth_ok = !r.needs_authorization || auth_st.has_active_authorization || auth_st.has_active_api_key
+            let auth_ready = cookie_ok && auth_ok
+            if only_missing && auth_ready {
+                continue
+            }
+
+            let ro = std.json.object()
+            ro.push("id", std.json.Value.Str { value: r.id.clone() })
+            ro.push("httpMethod", std.json.Value.Str { value: r.http_method.clone() })
+            ro.push("pattern", std.json.Value.Str { value: r.pattern.clone() })
+            ro.push("sampleUrl", std.json.Value.Str { value: r.sample_url.clone() })
+            ro.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(r.fetch_level) })
+            ro.push("needsBrowser", std.json.Value.Bool { value: r.needs_browser })
+            ro.push("needsCookie", std.json.Value.Bool { value: r.needs_cookie })
+            ro.push("needsAuthorization", std.json.Value.Bool { value: r.needs_authorization })
+            ro.push("curlViable", std.json.Value.Bool { value: r.curl_viable })
+            match r.auth_header_name {
+                .Some(h) => ro.push("authHeaderName", std.json.Value.Str { value: h.clone() }),
+                .None => ro.push("authHeaderName", std.json.Value.Null),
+            }
+            match r.auth_scheme {
+                .Some(sc) => ro.push("authScheme", std.json.Value.Str { value: sc.clone() }),
+                .None => ro.push("authScheme", std.json.Value.Null),
+            }
+            let cn = std.json.Value.parse(r.cookie_names_json) catch { _ => std.json.Value.parse("[]") catch { _ => std.json.Value.Null } }
+            ro.push("cookieNames", cn)
+            ro.push("authReady", std.json.Value.Bool { value: auth_ready })
+            route_vals.push(ro.finish())
+        }
+
+        let action_vals: Vec<std.json.Value> = Vec.new()
+        for mi in 0..manifests.len() {
+            let m = manifests[mi]
+            if m.needs_cookie { site_needs_cookie = true }
+            if m.needs_authorization { site_needs_auth = true }
+            if m.needs_browser { site_needs_browser = true }
+
+            let cookie_ok = !m.needs_cookie || auth_st.has_active_cookie
+            let auth_ok = !m.needs_authorization || auth_st.has_active_authorization || auth_st.has_active_api_key
+            let auth_ready = cookie_ok && auth_ok
+            if only_missing && auth_ready {
+                continue
+            }
+
+            let mo = std.json.object()
+            mo.push("id", std.json.Value.Str { value: m.id.clone() })
+            mo.push("tool", std.json.Value.Str { value: "${s.domain}.${m.action_name}" })
+            mo.push("actionName", std.json.Value.Str { value: m.action_name.clone() })
+            mo.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+            mo.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level) })
+            mo.push("preferredExecutor", std.json.Value.Str { value: m.preferred_executor.clone() })
+            mo.push("needsBrowser", std.json.Value.Bool { value: m.needs_browser })
+            mo.push("needsCookie", std.json.Value.Bool { value: m.needs_cookie })
+            mo.push("needsAuthorization", std.json.Value.Bool { value: m.needs_authorization })
+            mo.push("curlViable", std.json.Value.Bool { value: m.curl_viable })
+            mo.push("authReady", std.json.Value.Bool { value: auth_ready })
+            action_vals.push(mo.finish())
+        }
+
+        let missing: Vec<std.json.Value> = Vec.new()
+        if site_needs_cookie && !auth_st.has_active_cookie {
+            missing.push(std.json.Value.Str { value: "cookie" })
+        }
+        if site_needs_auth && !auth_st.has_active_authorization && !auth_st.has_active_api_key {
+            missing.push(std.json.Value.Str { value: "authorization" })
+        }
+        if only_missing && missing.is_empty() && route_vals.is_empty() && action_vals.is_empty() {
+            continue
+        }
+
+        let cred_vals: Vec<std.json.Value> = Vec.with_capacity(auth_st.credentials.len())
+        for ci in 0..auth_st.credentials.len() {
+            cred_vals.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(auth_st.credentials[ci]))
+        }
+
+        let vault_obj = std.json.object()
+        vault_obj.push("hasActiveCookie", std.json.Value.Bool { value: auth_st.has_active_cookie })
+        vault_obj.push("hasActiveAuthorization", std.json.Value.Bool { value: auth_st.has_active_authorization })
+        vault_obj.push("hasActiveApiKey", std.json.Value.Bool { value: auth_st.has_active_api_key })
+        vault_obj.push("credentials", std.json.Value.List { items: cred_vals.items })
+
+        let so = std.json.object()
+        so.push("siteId", std.json.Value.Str { value: s.id.clone() })
+        so.push("domain", std.json.Value.Str { value: s.domain.clone() })
+        so.push("displayName", std.json.Value.Str { value: s.display_name.clone() })
+        so.push("authType", std.json.Value.Str { value: s.auth_type.clone() })
+        so.push("needsCookie", std.json.Value.Bool { value: site_needs_cookie })
+        so.push("needsAuthorization", std.json.Value.Bool { value: site_needs_auth })
+        so.push("needsBrowser", std.json.Value.Bool { value: site_needs_browser })
+        let auth_satisfied = missing.is_empty()
+        so.push("missingCredentials", std.json.Value.List { items: missing.items })
+        so.push("authSatisfied", std.json.Value.Bool { value: auth_satisfied })
+        so.push("vault", vault_obj.finish())
+        so.push("routes", std.json.Value.List { items: route_vals.items })
+        so.push("actions", std.json.Value.List { items: action_vals.items })
+        site_items.push(so.finish())
+    }
+
+    let root = std.json.object()
+    root.push("sites", std.json.Value.List { items: site_items.items })
+    root.finish()
+}
+
+pub fn build_auth_requirements_resource_json(
+    mut handle: yaweb.db.client.DatabaseHandle,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, yaweb.service.monitor.PerfMonitor } {
+    build_auth_requirements_json(mut handle, "", false)
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { yaweb.utils.error.YawebError } {
+    let tools: Vec<mcp.Tool> = Vec.new()
+
+    // 1. check_site_auth
+    let s_check = mcp.Schema.parse(r#"{"type":"object","properties":{"domain":{"type":"string","description":"Indexed site domain (e.g. demo.yaweb.local, bahn.de)"},"route_pattern":{"type":"string","description":"Optional route pattern filter (e.g. /demo/account/profile)"},"action_name":{"type":"string","description":"Optional action name filter"}},"required":["domain"]}"#) catch { _ => mcp.Schema.empty_object() }
+    tools.push(
+        mcp.Tool.new(
+            "check_site_auth",
+            "Check what request level (direct HTTP/cURL vs cookie vs authorization vs browser) a site or route needs and whether valid credentials are stored in the SQLite vault.",
+            move s_check,
+        ).with_annotations(mcp.Tool.Annotations {
+            title: .Some("Check Site Auth & Fetch Level"),
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        }),
+    )
+
+    // 2. get_site_auth
+    let s_get = mcp.Schema.parse(r#"{"type":"object","properties":{"domain":{"type":"string","description":"Target site domain"},"credential_type":{"type":"string","enum":["all","cookie","authorization","api_key"],"default":"all","description":"Which credential type to retrieve"}},"required":["domain"]}"#) catch { _ => mcp.Schema.empty_object() }
+    tools.push(
+        mcp.Tool.new(
+            "get_site_auth",
+            "Retrieve active decrypted Cookie / Authorization / API Key headers for an indexed site from the encrypted SQLite vault so direct HTTP/cURL requests can run immediately.",
+            move s_get,
+        ).with_annotations(mcp.Tool.Annotations {
+            title: .Some("Get Site Cookie / Authorization"),
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        }),
+    )
+
+    // 3. capture_site_auth
+    let s_cap = mcp.Schema.parse(r#"{"type":"object","properties":{"domain":{"type":"string","description":"Target site domain"},"url":{"type":"string","description":"Optional URL to open for cookie/token capture (defaults to site route or https://<domain>)"},"actions_json":{"type":"string","description":"Optional blood-browser actions JSON array to perform login steps before reading cookies/storage"},"timeout_ms":{"type":"integer","default":15000,"description":"Browser capture timeout in ms"}},"required":["domain"]}"#) catch { _ => mcp.Schema.empty_object() }
+    tools.push(
+        mcp.Tool.new(
+            "capture_site_auth",
+            "Open a site with blood-browser (or direct HTTP Set-Cookie probe) to capture session cookies / storage authorization tokens and store them encrypted in the SQLite vault.",
+            move s_cap,
+        ).with_annotations(mcp.Tool.Annotations {
+            title: .Some("Capture Site Cookie / Auth via Browser"),
+            read_only_hint: .Some(false),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(false),
+            open_world_hint: .Some(true),
+        }),
+    )
+
+    // 4. set_site_auth
+    let s_set = mcp.Schema.parse(r#"{"type":"object","properties":{"domain":{"type":"string","description":"Target site domain"},"credential_type":{"type":"string","enum":["cookie","authorization","api_key"],"description":"Credential category to store"},"value":{"type":"string","description":"Raw cookie header string, Bearer token / Authorization value, or API key (stored encrypted with AES-256-GCM)"},"header_name":{"type":"string","description":"Optional HTTP header name (defaults to Cookie, Authorization, or X-API-Key)"},"auth_scheme":{"type":"string","description":"Optional auth scheme (e.g. Bearer, Basic, ApiKey)"},"expires_at":{"type":"string","description":"Optional RFC3339 expiration timestamp"},"source":{"type":"string","default":"mcp_auth","description":"Origin label (mcp_auth, manual, browser_capture, http_login)"}},"required":["domain","credential_type","value"]}"#) catch { _ => mcp.Schema.empty_object() }
+    tools.push(
+        mcp.Tool.new(
+            "set_site_auth",
+            "Encrypt (AES-256-GCM) and store a site's Cookie, Authorization token, or API Key into the SQLite credential vault for fast HTTP/cURL action execution.",
+            move s_set,
+        ).with_annotations(mcp.Tool.Annotations {
+            title: .Some("Store Site Cookie / Authorization"),
+            read_only_hint: .Some(false),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        }),
+    )
+
+    // 5. revoke_site_auth
+    let s_rev = mcp.Schema.parse(r#"{"type":"object","properties":{"domain":{"type":"string","description":"Target site domain"},"credential_type":{"type":"string","enum":["all","cookie","authorization","api_key"],"default":"all"}},"required":["domain"]}"#) catch { _ => mcp.Schema.empty_object() }
+    tools.push(
+        mcp.Tool.new(
+            "revoke_site_auth",
+            "Revoke stored Cookie / Authorization / API Key credentials for a site so stale sessions are cleared.",
+            move s_rev,
+        ).with_annotations(mcp.Tool.Annotations {
+            title: .Some("Revoke Site Auth Credentials"),
+            read_only_hint: .Some(false),
+            destructive_hint: .Some(true),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        }),
+    )
+
+    // 6. list_auth_requirements
+    let s_list = mcp.Schema.parse(r#"{"type":"object","properties":{"domain":{"type":"string","description":"Optional domain filter"},"only_missing":{"type":"boolean","default":false,"description":"When true, return only sites/routes missing required credentials"}}}"#) catch { _ => mcp.Schema.empty_object() }
+    tools.push(
+        mcp.Tool.new(
+            "list_auth_requirements",
+            "List all indexed sites, their route request levels (http_public -> browser_auth), and which sites are missing required cookies or authorization.",
+            move s_list,
+        ).with_annotations(mcp.Tool.Annotations {
+            title: .Some("List Site Auth Requirements"),
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        }),
+    )
+
+    let resources: Vec<mcp.Resource> = [
+        mcp.Resource {
+            uri: "yaweb://auth/requirements",
+            name: "Site Auth & Fetch Level Requirements",
+            description: .Some("All indexed sites, route request levels, and encrypted credential vault status (no secrets)"),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "yaweb://auth/sites",
+            name: "Indexed Sites & Auth Status",
+            description: .Some("Sites and stored credential metadata (no raw secrets)"),
+            mime_type: .Some("application/json"),
+        },
+    ]
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Static { items: move resources },
+    }) catch {
+        e => fail yaweb.utils.error.internal_error("Failed to build Auth MCP catalog: ${e.message}")
+    }
+}
+
+pub fn create_session() -> mcp.Session fails { yaweb.utils.error.YawebError } {
+    let catalog = build_catalog()?
+    let cfg = mcp.Session.Config {
+        server: mcp.Implementation { name: "yaweb-auth", version: yaweb.utils.constant.VERSION },
+        tool_changes: .Fixed,
+    }
+    mcp.Session.new(move cfg, move catalog) catch {
+        e => fail yaweb.utils.error.internal_error("Failed to initialize Auth MCP session: ${e.message}")
+    }
+}
+
+priv fn capture_cookie_js() -> str {
+    r#"(() => {
+  const cookie = document.cookie || '';
+  const tokenKeys = ['token','access_token','accessToken','auth_token','authToken','jwt','id_token','bearer','api_key','apiKey'];
+  let authToken = '';
+  let authKey = '';
+  try {
+    for (const k of tokenKeys) {
+      const v = window.localStorage ? window.localStorage.getItem(k) : null;
+      if (v && v.trim()) { authToken = v.trim(); authKey = 'localStorage.' + k; break; }
+    }
+    if (!authToken) {
+      for (const k of tokenKeys) {
+        const v = window.sessionStorage ? window.sessionStorage.getItem(k) : null;
+        if (v && v.trim()) { authToken = v.trim(); authKey = 'sessionStorage.' + k; break; }
+      }
+    }
+  } catch (e) {}
+  return { url: window.location.href, title: document.title || '', cookie, authToken, authKey };
+})()"#
+}
+
+priv fn extract_cookie_header_from_set_cookies(set_cookies: Vec<str>) -> str {
+    let pairs: Vec<str> = Vec.new()
+    for i in 0..set_cookies.len() {
+        let sc = set_cookies[i]
+        let semi = sc.find(";") catch { _ => sc.len() }
+        let pair = sc[0u64..semi].trim()
+        if !pair.is_empty() && pair.contains("=") {
+            pairs.push(pair)
+        }
+    }
+    std.text.join(pairs, "; ")
+}
+
+priv fn handle_check_site_auth(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    args: std.json.Value,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let domain = if args.get_view("domain") is .Some(d) { yaweb.utils.text.ascii_lower((d.as_str() ?? "").trim()) } else { "" }
+    if domain.is_empty() {
+        return (false, r#"{"error":"INVALID_ARGUMENT","message":"domain is required"}"#)
+    }
+    let route_filter = if args.get_view("route_pattern") is .Some(r) { (r.as_str() ?? "").trim() } else { "" }
+    let action_filter = if args.get_view("action_name") is .Some(a) { (a.as_str() ?? "").trim() } else { "" }
+
+    let site_opt = yaweb.db.queries.get_site_by_domain(mut handle, domain) catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+    let .Some(site) = site_opt else {
+        let o = std.json.object()
+        o.push("found", std.json.Value.Bool { value: false })
+        o.push("domain", std.json.Value.Str { value: domain })
+        o.push("message", std.json.Value.Str { value: "Site is not indexed yet" })
+        return (true, o.finish().encode())
+    }
+
+    let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, site.id) catch { _ => Vec.new() }
+    let manifests = yaweb.db.queries.list_manifests_by_site(mut handle, site.id) catch { _ => Vec.new() }
+    let auth_st = yaweb.db.queries.get_site_auth_status(mut handle, site.id) catch {
+        _ => yaweb.db.queries.SiteAuthStatus {
+            has_active_cookie: false,
+            has_active_authorization: false,
+            has_active_api_key: false,
+            credentials: Vec.new(),
+        }
+    }
+
+    let needs_cookie = false
+    let needs_auth = false
+    let needs_browser = false
+    let curl_viable = true
+    let max_rank: i64 = 1i64
+    let max_level = yaweb.lib.manifest_schema.FetchLevel.HttpPublic
+    let req_auth_hdr: Option<str> = Option.None
+    let req_auth_scheme: Option<str> = Option.None
+    let req_cookies: Vec<str> = Vec.new()
+    let req_cookies_seen: Set<str> = Set.new()
+
+    let route_vals: Vec<std.json.Value> = Vec.new()
+    for i in 0..routes.len() {
+        let r = routes[i]
+        if !route_filter.is_empty() && r.pattern != route_filter { continue }
+        if r.needs_cookie { needs_cookie = true }
+        if r.needs_authorization { needs_auth = true }
+        if r.needs_browser { needs_browser = true }
+        if !r.curl_viable { curl_viable = false }
+        let rk = yaweb.lib.manifest_schema.fetch_level_rank(r.fetch_level)
+        if rk > max_rank { max_rank = rk; max_level = r.fetch_level }
+        if req_auth_hdr is .None && r.auth_header_name is .Some(h) { req_auth_hdr = Option.Some(h.clone()) }
+        if req_auth_scheme is .None && r.auth_scheme is .Some(sc) { req_auth_scheme = Option.Some(sc.clone()) }
+        let cn = std.json.Value.parse(r.cookie_names_json) catch { _ => std.json.Value.Null }
+        if cn.is_array() {
+            for j in 0..cn.len() {
+                if (cn.at(j) catch { _ => std.json.Value.Null }).as_str() is .Some(name) && !req_cookies_seen.contains(name) {
+                    let _ = req_cookies_seen.insert(name.clone())
+                    req_cookies.push(name)
+                }
+            }
+        }
+        route_vals.push(yaweb.db.schema.route_templates.route_template_to_json(r))
+    }
+
+    let action_vals: Vec<std.json.Value> = Vec.new()
+    for i in 0..manifests.len() {
+        let m = manifests[i]
+        if !action_filter.is_empty() && m.action_name != action_filter { continue }
+        if m.needs_cookie { needs_cookie = true }
+        if m.needs_authorization { needs_auth = true }
+        if m.needs_browser { needs_browser = true }
+        if !m.curl_viable { curl_viable = false }
+        let rk = yaweb.lib.manifest_schema.fetch_level_rank(m.fetch_level)
+        if rk > max_rank { max_rank = rk; max_level = m.fetch_level }
+        if req_auth_hdr is .None && m.auth_header_name is .Some(h) { req_auth_hdr = Option.Some(h.clone()) }
+        if req_auth_scheme is .None && m.auth_scheme is .Some(sc) { req_auth_scheme = Option.Some(sc.clone()) }
+        let cn = std.json.Value.parse(m.cookie_names_json) catch { _ => std.json.Value.Null }
+        if cn.is_array() {
+            for j in 0..cn.len() {
+                if (cn.at(j) catch { _ => std.json.Value.Null }).as_str() is .Some(name) && !req_cookies_seen.contains(name) {
+                    let _ = req_cookies_seen.insert(name.clone())
+                    req_cookies.push(name)
+                }
+            }
+        }
+        let mo = std.json.object()
+        mo.push("id", std.json.Value.Str { value: m.id.clone() })
+        mo.push("actionName", std.json.Value.Str { value: m.action_name.clone() })
+        mo.push("status", std.json.Value.Str { value: yaweb.lib.manifest_schema.manifest_status_to_str(m.status) })
+        mo.push("fetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(m.fetch_level) })
+        mo.push("preferredExecutor", std.json.Value.Str { value: m.preferred_executor.clone() })
+        mo.push("needsBrowser", std.json.Value.Bool { value: m.needs_browser })
+        mo.push("needsCookie", std.json.Value.Bool { value: m.needs_cookie })
+        mo.push("needsAuthorization", std.json.Value.Bool { value: m.needs_authorization })
+        mo.push("curlViable", std.json.Value.Bool { value: m.curl_viable })
+        action_vals.push(mo.finish())
+    }
+
+    let missing: Vec<std.json.Value> = Vec.new()
+    if needs_cookie && !auth_st.has_active_cookie {
+        missing.push(std.json.Value.Str { value: "cookie" })
+    }
+    if needs_auth && !auth_st.has_active_authorization && !auth_st.has_active_api_key {
+        missing.push(std.json.Value.Str { value: "authorization" })
+    }
+    let satisfied = missing.is_empty()
+    let rec = if !satisfied {
+        if needs_cookie && !auth_st.has_active_cookie {
+            "Call capture_site_auth or set_site_auth with credential_type='cookie' for '${site.domain}'"
+        } else {
+            "Call set_site_auth with credential_type='authorization' (or 'api_key') for '${site.domain}'"
+        }
+    } else if needs_browser && !curl_viable {
+        "Auth satisfied; route requires blood-browser execution"
+    } else {
+        "Ready for fast direct HTTP/cURL execution"
+    }
+
+    let cred_vals: Vec<std.json.Value> = Vec.with_capacity(auth_st.credentials.len())
+    for i in 0..auth_st.credentials.len() {
+        cred_vals.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(auth_st.credentials[i]))
+    }
+
+    let vault_o = std.json.object()
+    vault_o.push("hasActiveCookie", std.json.Value.Bool { value: auth_st.has_active_cookie })
+    vault_o.push("hasActiveAuthorization", std.json.Value.Bool { value: auth_st.has_active_authorization })
+    vault_o.push("hasActiveApiKey", std.json.Value.Bool { value: auth_st.has_active_api_key })
+    vault_o.push("credentials", std.json.Value.List { items: cred_vals.items })
+
+    let cn_vals: Vec<std.json.Value> = Vec.with_capacity(req_cookies.len())
+    for i in 0..req_cookies.len() {
+        cn_vals.push(std.json.Value.Str { value: req_cookies[i].clone() })
+    }
+
+    let out = std.json.object()
+    out.push("found", std.json.Value.Bool { value: true })
+    out.push("siteId", std.json.Value.Str { value: site.id.clone() })
+    out.push("domain", std.json.Value.Str { value: site.domain.clone() })
+    out.push("displayName", std.json.Value.Str { value: site.display_name.clone() })
+    out.push("authType", std.json.Value.Str { value: site.auth_type.clone() })
+    out.push("maxFetchLevel", std.json.Value.Str { value: yaweb.lib.manifest_schema.fetch_level_to_str(max_level) })
+    out.push("needsCookie", std.json.Value.Bool { value: needs_cookie })
+    out.push("needsAuthorization", std.json.Value.Bool { value: needs_auth })
+    out.push("needsBrowser", std.json.Value.Bool { value: needs_browser })
+    out.push("curlViable", std.json.Value.Bool { value: curl_viable })
+    out.push("requiredCookieNames", std.json.Value.List { items: cn_vals.items })
+    match req_auth_hdr {
+        .Some(h) => out.push("requiredAuthHeader", std.json.Value.Str { value: h }),
+        .None => out.push("requiredAuthHeader", std.json.Value.Null),
+    }
+    match req_auth_scheme {
+        .Some(sc) => out.push("requiredAuthScheme", std.json.Value.Str { value: sc }),
+        .None => out.push("requiredAuthScheme", std.json.Value.Null),
+    }
+    out.push("authSatisfied", std.json.Value.Bool { value: satisfied })
+    out.push("missingCredentials", std.json.Value.List { items: missing.items })
+    out.push("recommendedNextStep", std.json.Value.Str { value: rec })
+    out.push("vault", vault_o.finish())
+    out.push("routes", std.json.Value.List { items: route_vals.items })
+    out.push("actions", std.json.Value.List { items: action_vals.items })
+    (true, out.finish().encode())
+}
+
+priv fn handle_get_site_auth(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    ctx: AuthMcpContext,
+    args: std.json.Value,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let domain = if args.get_view("domain") is .Some(d) { yaweb.utils.text.ascii_lower((d.as_str() ?? "").trim()) } else { "" }
+    if domain.is_empty() {
+        return (false, r#"{"error":"INVALID_ARGUMENT","message":"domain is required"}"#)
+    }
+    let want_type = if args.get_view("credential_type") is .Some(t) { yaweb.utils.text.ascii_lower((t.as_str() ?? "all").trim()) } else { "all" }
+
+    let site_opt = yaweb.db.queries.get_site_by_domain(mut handle, domain) catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+    let .Some(site) = site_opt else {
+        let o = std.json.object()
+        o.push("found", std.json.Value.Bool { value: false })
+        o.push("domain", std.json.Value.Str { value: domain })
+        o.push("message", std.json.Value.Str { value: "Site not found in database" })
+        return (true, o.finish().encode())
+    }
+
+    let types_to_check: Vec<str> = if want_type == "all" || want_type.is_empty() {
+        ["cookie", "authorization", "api_key"]
+    } else {
+        [want_type.clone()]
+    }
+
+    let headers_obj = std.json.object()
+    let curl_args: Vec<std.json.Value> = Vec.new()
+    let cred_meta: Vec<std.json.Value> = Vec.new()
+    let found_any = false
+
+    for i in 0..types_to_check.len() {
+        let ct = types_to_check[i]
+        let row_opt = yaweb.db.queries.get_active_site_credential(mut handle, site.id, ct) catch { _ => .None }
+        if row_opt is .Some(row) {
+            let dec = yaweb.utils.crypto.decrypt_vault_secret(row.encrypted_value, ctx.runner_cfg.signing_secret) catch { _ => "" }
+            if !dec.is_empty() {
+                found_any = true
+                let hdr_name = if row.header_name.is_empty() {
+                    if ct == "cookie" { "Cookie" } else if ct == "api_key" { "X-API-Key" } else { "Authorization" }
+                } else {
+                    row.header_name.clone()
+                }
+                let scheme = row.auth_scheme ?? ""
+                let hdr_val = if ct == "authorization" && !scheme.is_empty() && !dec.contains(" ") {
+                    "$scheme $dec"
+                } else {
+                    dec
+                }
+                headers_obj.push(hdr_name.clone(), std.json.Value.Str { value: hdr_val.clone() })
+                curl_args.push(std.json.Value.Str { value: "-H" })
+                curl_args.push(std.json.Value.Str { value: "$hdr_name: $hdr_val" })
+                cred_meta.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(row))
+            }
+        }
+    }
+
+    let out = std.json.object()
+    out.push("found", std.json.Value.Bool { value: found_any })
+    out.push("siteId", std.json.Value.Str { value: site.id.clone() })
+    out.push("domain", std.json.Value.Str { value: site.domain.clone() })
+    out.push("headers", headers_obj.finish())
+    out.push("curlHeaderArgs", std.json.Value.List { items: curl_args.items })
+    out.push("credentials", std.json.Value.List { items: cred_meta.items })
+    if !found_any {
+        out.push("instructions", std.json.Value.Str { value: "No active credentials stored for '${site.domain}'. Call 'capture_site_auth' to obtain cookies via blood-browser or 'set_site_auth' to store a cookie/token." })
+    }
+    (true, out.finish().encode())
+}
+
+priv fn handle_set_site_auth(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    ctx: AuthMcpContext,
+    args: std.json.Value,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let domain = if args.get_view("domain") is .Some(d) { yaweb.utils.text.ascii_lower((d.as_str() ?? "").trim()) } else { "" }
+    let cred_type = if args.get_view("credential_type") is .Some(t) { yaweb.utils.text.ascii_lower((t.as_str() ?? "").trim()) } else { "" }
+    let raw_val = if args.get_view("value") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+    if domain.is_empty() || cred_type.is_empty() || raw_val.is_empty() {
+        return (false, r#"{"error":"INVALID_ARGUMENT","message":"domain, credential_type, and value are required"}"#)
+    }
+
+    let site = yaweb.db.queries.upsert_site(mut handle, domain, domain, "none", "active") catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+
+    let default_hdr = if cred_type == "cookie" { "Cookie" } else if cred_type == "api_key" { "X-API-Key" } else { "Authorization" }
+    let hdr_name = if args.get_view("header_name") is .Some(h) {
+        let s = (h.as_str() ?? "").trim()
+        if s.is_empty() { default_hdr } else { s }
+    } else { default_hdr }
+
+    let auth_scheme: Option<str> = if args.get_view("auth_scheme") is .Some(sc) {
+        let s = (sc.as_str() ?? "").trim()
+        if s.is_empty() { Option.None } else { Option.Some(s) }
+    } else if cred_type == "authorization" {
+        Option.Some("Bearer")
+    } else if cred_type == "api_key" {
+        Option.Some("ApiKey")
+    } else {
+        Option.None
+    }
+
+    let expires_at: Option<str> = if args.get_view("expires_at") is .Some(ex) {
+        let s = (ex.as_str() ?? "").trim()
+        if s.is_empty() { Option.None } else { Option.Some(s) }
+    } else { Option.None }
+
+    let source = if args.get_view("source") is .Some(sr) {
+        let s = (sr.as_str() ?? "mcp_auth").trim()
+        if s.is_empty() { "mcp_auth" } else { s }
+    } else { "mcp_auth" }
+
+    let cookie_names_json = if cred_type == "cookie" {
+        yaweb.lib.manifest_schema.encode_string_list_json(yaweb.lib.manifest_schema.parse_cookie_header_names(raw_val))
+    } else {
+        "[]"
+    }
+
+    let enc = yaweb.utils.crypto.encrypt_vault_secret(raw_val, ctx.runner_cfg.signing_secret) catch {
+        e => return (false, err_json("VAULT_ERROR", e.message))
+    }
+
+    let saved = yaweb.db.queries.upsert_site_credential(
+        mut handle,
+        site.id,
+        cred_type,
+        hdr_name,
+        auth_scheme,
+        enc,
+        cookie_names_json,
+        source,
+        expires_at,
+    ) catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+
+    if site.auth_type == "none" {
+        let next_auth_type = if cred_type == "cookie" { "cookie_vault" } else if cred_type == "api_key" { "api_key" } else { "oauth" }
+        let _ = yaweb.db.queries.update_site_auth_type(mut handle, site.id, next_auth_type) catch { _ => () }
+    }
+
+    let out = std.json.object()
+    out.push("stored", std.json.Value.Bool { value: true })
+    out.push("domain", std.json.Value.Str { value: site.domain.clone() })
+    out.push("credential", yaweb.db.schema.site_credentials.site_credential_to_public_json(saved))
+    (true, out.finish().encode())
+}
+
+priv fn handle_capture_site_auth(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    ctx: AuthMcpContext,
+    args: std.json.Value,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, yaweb.service.monitor.PerfMonitor } {
+    let domain = if args.get_view("domain") is .Some(d) { yaweb.utils.text.ascii_lower((d.as_str() ?? "").trim()) } else { "" }
+    if domain.is_empty() {
+        return (false, r#"{"error":"INVALID_ARGUMENT","message":"domain is required"}"#)
+    }
+
+    let site = yaweb.db.queries.upsert_site(mut handle, domain, domain, "none", "active") catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+
+    let target_url = if args.get_view("url") is .Some(u) { (u.as_str() ?? "").trim() } else { "" }
+    if target_url.is_empty() {
+        let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, site.id) catch { _ => Vec.new() }
+        if !routes.is_empty() {
+            target_url = routes[0].sample_url.clone()
+        } else {
+            target_url = "https://${site.domain}/"
+        }
+    }
+    let actions_json = if args.get_view("actions_json") is .Some(a) { a.as_str() ?? "" } else { "" }
+    let timeout_ms = if args.get_view("timeout_ms") is .Some(t) { t.as_u64() ?? ctx.runner_cfg.default_timeout_ms } else { ctx.runner_cfg.default_timeout_ms }
+
+    let captured_cookie = ""
+    let captured_token = ""
+    let capture_method = "blood-browser"
+    let browser_err = ""
+
+    let eval_out = try {
+        yaweb.utils.browser.eval_page(target_url, capture_cookie_js(), actions_json, timeout_ms, ctx.runner_cfg.browser_bin)?
+    }
+    match eval_out {
+        .Ok(ev) => {
+            if ev.data.get_view("cookie") is .Some(c) { captured_cookie = (c.as_str() ?? "").trim() }
+            if ev.data.get_view("authToken") is .Some(t) { captured_token = (t.as_str() ?? "").trim() }
+        },
+        .Err(e) => {
+            browser_err = e.message.clone()
+        },
+    }
+
+    // Fallback/supplement: inspect direct HTTP Set-Cookie headers (captures HttpOnly cookies!)
+    if captured_cookie.is_empty() {
+        let plan = std.json.object()
+        plan.push("kind", std.json.Value.Str { value: "http" })
+        plan.push("method", std.json.Value.Str { value: "GET" })
+        plan.push("url", std.json.Value.Str { value: target_url.clone() })
+        plan.push("timeoutMs", std.json.Value.from_u64(timeout_ms))
+        let http_res = yaweb.service.runner.http_executor.execute_http_plan(
+            plan.finish(),
+            std.json.object().finish(),
+            Option.None,
+            ctx.runner_cfg.signing_secret,
+            timeout_ms,
+        )
+        let sc_header = extract_cookie_header_from_set_cookies(http_res.set_cookies)
+        if !sc_header.is_empty() {
+            captured_cookie = sc_header
+            capture_method = if browser_err.is_empty() { "http_set_cookie" } else { "http_set_cookie_fallback" }
+        }
+    }
+
+    let stored_meta: Vec<std.json.Value> = Vec.new()
+    if !captured_cookie.is_empty() {
+        let cnames = yaweb.lib.manifest_schema.encode_string_list_json(
+            yaweb.lib.manifest_schema.parse_cookie_header_names(captured_cookie),
+        )
+        let enc_c = yaweb.utils.crypto.encrypt_vault_secret(captured_cookie, ctx.runner_cfg.signing_secret) catch {
+            e => return (false, err_json("VAULT_ERROR", e.message))
+        }
+        let saved_c = yaweb.db.queries.upsert_site_credential(
+            mut handle,
+            site.id,
+            "cookie",
+            "Cookie",
+            Option.None,
+            enc_c,
+            cnames,
+            "browser_capture",
+            Option.None,
+        ) catch {
+            e => return (false, err_json("DB_ERROR", e.message))
+        }
+        if site.auth_type == "none" {
+            let _ = yaweb.db.queries.update_site_auth_type(mut handle, site.id, "cookie_vault") catch { _ => () }
+        }
+        stored_meta.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(saved_c))
+    }
+
+    if !captured_token.is_empty() {
+        let enc_t = yaweb.utils.crypto.encrypt_vault_secret(captured_token, ctx.runner_cfg.signing_secret) catch {
+            e => return (false, err_json("VAULT_ERROR", e.message))
+        }
+        let saved_t = yaweb.db.queries.upsert_site_credential(
+            mut handle,
+            site.id,
+            "authorization",
+            "Authorization",
+            Option.Some("Bearer"),
+            enc_t,
+            "[]",
+            "browser_capture",
+            Option.None,
+        ) catch {
+            e => return (false, err_json("DB_ERROR", e.message))
+        }
+        if site.auth_type == "none" {
+            let _ = yaweb.db.queries.update_site_auth_type(mut handle, site.id, "oauth") catch { _ => () }
+        }
+        stored_meta.push(yaweb.db.schema.site_credentials.site_credential_to_public_json(saved_t))
+    }
+
+    let out = std.json.object()
+    out.push("domain", std.json.Value.Str { value: site.domain.clone() })
+    out.push("url", std.json.Value.Str { value: target_url })
+    out.push("captureMethod", std.json.Value.Str { value: capture_method })
+    out.push("capturedCookie", std.json.Value.Bool { value: !captured_cookie.is_empty() })
+    out.push("capturedAuthorization", std.json.Value.Bool { value: !captured_token.is_empty() })
+    out.push("storedCredentials", std.json.Value.List { items: stored_meta.items })
+    if !browser_err.is_empty() {
+        out.push("browserNote", std.json.Value.Str { value: browser_err })
+    }
+    if captured_cookie.is_empty() && captured_token.is_empty() {
+        out.push("message", std.json.Value.Str { value: "No cookie or storage token observed automatically. Supply login steps via actions_json or store credentials directly with set_site_auth." })
+    }
+    (true, out.finish().encode())
+}
+
+priv fn handle_revoke_site_auth(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    args: std.json.Value,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let domain = if args.get_view("domain") is .Some(d) { yaweb.utils.text.ascii_lower((d.as_str() ?? "").trim()) } else { "" }
+    if domain.is_empty() {
+        return (false, r#"{"error":"INVALID_ARGUMENT","message":"domain is required"}"#)
+    }
+    let cred_type = if args.get_view("credential_type") is .Some(t) { yaweb.utils.text.ascii_lower((t.as_str() ?? "all").trim()) } else { "all" }
+    let site_opt = yaweb.db.queries.get_site_by_domain(mut handle, domain) catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+    let .Some(site) = site_opt else {
+        return (false, r#"{"error":"NOT_FOUND","message":"Site not found"}"#)
+    }
+    yaweb.db.queries.mark_site_credential_status(mut handle, site.id, cred_type, "revoked") catch {
+        e => return (false, err_json("DB_ERROR", e.message))
+    }
+    let out = std.json.object()
+    out.push("revoked", std.json.Value.Bool { value: true })
+    out.push("domain", std.json.Value.Str { value: site.domain.clone() })
+    out.push("credentialType", std.json.Value.Str { value: cred_type })
+    (true, out.finish().encode())
+}
+
+pub fn handle_event(
+    mut session: mcp.Session,
+    mut handle: yaweb.db.client.DatabaseHandle,
+    ctx: AuthMcpContext,
+    ev: mcp.Event,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, yaweb.service.monitor.PerfMonitor } {
+    match ev {
+        .CallTool { call } => {
+            let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.mcp.auth_mcp_server", "call_tool", "src/service/mcp/auth_mcp_server.blood", "mcp")
+            let raw_args = if call.arguments_raw.trim().is_empty() {
+                std.json.object().finish()
+            } else {
+                std.json.Value.parse(call.arguments_raw) catch { _ => std.json.object().finish() }
+            }
+
+            let (ok, payload) = match call.name {
+                "check_site_auth" => handle_check_site_auth(mut handle, raw_args),
+                "get_site_auth" => handle_get_site_auth(mut handle, ctx, raw_args),
+                "capture_site_auth" => handle_capture_site_auth(mut handle, ctx, raw_args),
+                "set_site_auth" => handle_set_site_auth(mut handle, ctx, raw_args),
+                "revoke_site_auth" => handle_revoke_site_auth(mut handle, raw_args),
+                "list_auth_requirements" => {
+                    let dom = if raw_args.get_view("domain") is .Some(d) { d.as_str() ?? "" } else { "" }
+                    let only_m = if raw_args.get_view("only_missing") is .Some(b) { b.as_bool() ?? false } else { false }
+                    (true, build_auth_requirements_json(mut handle, dom, only_m).encode())
+                },
+                _ => {
+                    let o = std.json.object()
+                    o.push("error", std.json.Value.Str { value: "TOOL_NOT_FOUND" })
+                    o.push("message", std.json.Value.Str { value: "Unknown Auth MCP tool '${call.name}'" })
+                    (false, o.finish().encode())
+                },
+            }
+
+            let _ = yaweb.service.monitor.PerfMonitor.finish("service.mcp.auth_mcp_server", "call_tool", "src/service/mcp/auth_mcp_server.blood", "mcp", mon_start, ok, call.name)
+            let tool_res = if ok { mcp.Tool.Result.text(move payload) } else { mcp.Tool.Result.error(move payload) }
+            let _ = session.reply_tool(call.id, move tool_res)
+        },
+
+        .ReadResource { request } => {
+            if request.uri == "yaweb://auth/requirements" || request.uri == "yaweb://auth/sites" {
+                let text = build_auth_requirements_json(mut handle, "", false).encode()
+                let contents: Vec<mcp.Resource.Contents> = [
+                    mcp.Resource.Contents.Text {
+                        uri: request.uri.clone(),
+                        mime_type: .Some("application/json"),
+                        text: move text,
+                    },
+                ]
+                let _ = session.reply_resource_contents(request.id, move contents)
+            } else {
+                let _ = session.reply_error(request.id, jsonrpc.RpcError.invalid_params("Unknown Auth MCP resource URI: ${request.uri}"))
+            }
+        },
+
+        _ => (),
+    }
+}
+
+pub fn run_stdio_server(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let logger = yaweb.utils.logger.new("AUTHMC", .Info, true)
+    let ctx = new_context(runner_cfg)
+    let session = create_session()?
+    let runner = mcp.stdio.Runner.new()
+
+    yaweb.utils.logger.log(logger, "yaweb Auth MCP stdio server ready")
+
+    while true {
+        let ev_opt = runner.next(mut session) catch {
+            e => {
+                yaweb.utils.logger.error(logger, "Auth MCP stdio transport error: ${e.message}")
+                break
+            }
+        }
+        match ev_opt {
+            .Some(ev) => {
+                handle_event(mut session, mut handle, ctx, ev)
+                let _ = runner.flush(mut session) catch { _ => false }
+            },
+            .None => break,
+        }
+    }
+}
+
+pub fn handle_http_jsonrpc(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    body_bytes: [u8],
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let ctx = new_context(runner_cfg)
+    let session = create_session()?
+
+    let parsed = std.json.Value.parse_bytes(body_bytes) catch { _ => std.json.Value.Null }
+    let method = if parsed.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method != "initialize" {
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"http-client","version":"1.0"}}}"#).view_of())
+        let _ = session.take_outbound()
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).view_of())
+        let _ = session.take_outbound()
+    }
+
+    if session.feed(body_bytes) is .Some(ev) {
+        handle_event(mut session, mut handle, ctx, ev)
+    }
+    let outbound = session.take_outbound()
+    if outbound.is_empty() {
+        return r#"{"jsonrpc":"2.0","result":{}}"#
+    }
+    outbound[0].bytes.to_str() catch { _ => r#"{"jsonrpc":"2.0","result":{}}"# }
+}

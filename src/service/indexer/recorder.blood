@@ -196,7 +196,12 @@ pub fn record_session(
     actions_json: str = "",
     timeout_ms: u64 = 15000u64,
     browser_override: str = "",
-) -> RecordSessionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { yaweb.utils.error.YawebError } {
+) -> RecordSessionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.indexer.recorder", "record_session", "src/service/indexer/recorder.blood", "indexer")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.indexer.recorder", "record_session", "src/service/indexer/recorder.blood", "indexer", mon_start, mon_ok, url)
+    }
     let logger = yaweb.utils.logger.new("RECORD")
     if !url.starts_with("http://") && !url.starts_with("https://") {
         fail yaweb.utils.error.indexer_error("Invalid URL for recording: $url")
@@ -268,6 +273,7 @@ pub fn record_session(
 
     yaweb.utils.logger.log(logger, "Saved trace archive: $zip_path (forms=$forms_captured)")
 
+    mon_ok = true
     RecordSessionResult {
         site: site,
         url: url.clone(),

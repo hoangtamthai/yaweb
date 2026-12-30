@@ -4,8 +4,19 @@ pub fn handle_mcp_request(
     mut handle: yaweb.db.client.DatabaseHandle,
     runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
     body_bytes: [u8],
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
     let resp_json = yaweb.service.mcp.mcp_server.handle_http_jsonrpc(mut handle, runner_cfg, body_bytes) catch {
+        e => return yaweb.api.controller.actions_api.error_json_response(e)
+    }
+    http.Response.text(200u16, resp_json).with_content_type("application/json")
+}
+
+pub fn handle_auth_mcp_request(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    runner_cfg: yaweb.service.runner.action_runner.RunnerConfig,
+    body_bytes: [u8],
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } {
+    let resp_json = yaweb.service.mcp.auth_mcp_server.handle_http_jsonrpc(mut handle, runner_cfg, body_bytes) catch {
         e => return yaweb.api.controller.actions_api.error_json_response(e)
     }
     http.Response.text(200u16, resp_json).with_content_type("application/json")

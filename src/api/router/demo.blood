@@ -60,3 +60,72 @@ pub fn handle_charge_payment(body_bytes: [u8]) -> http.Response needs { std.sys.
     root.push("currency", std.json.Value.Str { value: currency })
     http.Response.text(201u16, root.finish().encode()).with_content_type("application/json")
 }
+
+/// Demo L2 (http_cookie) route: requires Cookie containing yaweb_session=...
+pub fn handle_account_profile(cookie_header: Option<str>) -> http.Response {
+    let cookie = cookie_header ?? ""
+    if !cookie.contains("yaweb_session=") {
+        let err = std.json.object()
+        err.push("ok", std.json.Value.Bool { value: false })
+        err.push("error", std.json.Value.Str { value: "COOKIE_REQUIRED" })
+        err.push("message", std.json.Value.Str { value: "Missing required session cookie 'yaweb_session'" })
+        return http.Response.text(401u16, err.finish().encode())
+            .with_content_type("application/json")
+            .with_header("Set-Cookie", "yaweb_session=demo_cookie_token; Path=/")
+    }
+    let profile = std.json.object()
+    profile.push("userId", std.json.Value.Str { value: "usr_demo_01" })
+    profile.push("name", std.json.Value.Str { value: "Ada Lovelace" })
+    profile.push("tier", std.json.Value.Str { value: "pro" })
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: true })
+    root.push("authMethod", std.json.Value.Str { value: "cookie" })
+    root.push("profile", profile.finish())
+    http.Response.text(200u16, root.finish().encode()).with_content_type("application/json")
+}
+
+/// Demo L3 (http_auth) route: requires Authorization: Bearer <token>
+pub fn handle_admin_orders(auth_header: Option<str>) -> http.Response {
+    let auth = (auth_header ?? "").trim()
+    if !auth.starts_with("Bearer ") || auth.len() <= 7u64 {
+        let err = std.json.object()
+        err.push("ok", std.json.Value.Bool { value: false })
+        err.push("error", std.json.Value.Str { value: "AUTHORIZATION_REQUIRED" })
+        err.push("message", std.json.Value.Str { value: "Missing Authorization Bearer token" })
+        return http.Response.text(401u16, err.finish().encode())
+            .with_content_type("application/json")
+            .with_header("WWW-Authenticate", "Bearer realm=\"yaweb-demo\"")
+    }
+    let o1 = std.json.object()
+    o1.push("orderId", std.json.Value.Str { value: "ord_1001" })
+    o1.push("status", std.json.Value.Str { value: "shipped" })
+    o1.push("totalCents", std.json.Value.from_i64(14900i64))
+    let orders: Vec<std.json.Value> = [o1.finish()]
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool { value: true })
+    root.push("authMethod", std.json.Value.Str { value: "bearer" })
+    root.push("orders", std.json.Value.List { items: orders.items })
+    http.Response.text(200u16, root.finish().encode()).with_content_type("application/json")
+}
+
+/// Demo L4 (browser_public) route: client-side JS SPA shell that requires browser hydration
+pub fn handle_spa_catalog() -> http.Response {
+    let html = r#"<!DOCTYPE html><html lang="en" data-yaweb-spa="true"><head><meta charset="UTF-8"><title>Demo SPA Catalog</title></head><body><noscript>Enable JavaScript to run this catalog.</noscript><div id="app">Loading...</div><script>document.getElementById('app').innerHTML='<div class="spa-catalog-ready"><h1>Mechanical Action Keyboard</h1><p>$149.00</p></div>';</script></body></html>"#
+    http.Response.text(200u16, html).with_content_type("text/html; charset=utf-8")
+}
+
+/// Demo L5 (browser_auth) route: requires both session cookie and JS browser hydration
+pub fn handle_spa_account(cookie_header: Option<str>) -> http.Response {
+    let cookie = cookie_header ?? ""
+    if !cookie.contains("yaweb_session=") {
+        let err = std.json.object()
+        err.push("ok", std.json.Value.Bool { value: false })
+        err.push("error", std.json.Value.Str { value: "COOKIE_REQUIRED" })
+        err.push("message", std.json.Value.Str { value: "Session cookie 'yaweb_session' required for SPA account" })
+        return http.Response.text(401u16, err.finish().encode())
+            .with_content_type("application/json")
+            .with_header("Set-Cookie", "yaweb_session=demo_cookie_token; Path=/")
+    }
+    let html = r#"<!DOCTYPE html><html lang="en" data-yaweb-spa="true"><head><meta charset="UTF-8"><title>Demo Authenticated SPA</title></head><body><noscript>Enable JavaScript to view account.</noscript><div id="app">Loading...</div><script>document.getElementById('app').innerHTML='<div class="spa-account-ready"><h1>Ada Lovelace Workspace</h1></div>';</script></body></html>"#
+    http.Response.text(200u16, html).with_content_type("text/html; charset=utf-8")
+}

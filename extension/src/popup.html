@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>yaweb Flow Recorder</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup">
+    <header class="header">
+      <div class="brand-wrap">
+        <div class="logo-box">
+          <img src="icons/icon-32.png" alt="yaweb" class="logo-img" />
+        </div>
+        <div>
+          <div class="brand-title">yaweb</div>
+          <div class="brand-sub">Flow &amp; HAR Recorder · <span id="browserTag">Browser</span></div>
+        </div>
+      </div>
+      <span id="statusPill" class="status-pill status-idle">IDLE</span>
+    </header>
+
+    <section class="card">
+      <div class="field-grid">
+        <label class="field">
+          <span>Target Site</span>
+          <input id="siteInput" type="text" placeholder="example.com" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>Action Name (optional)</span>
+          <input id="actionInput" type="text" placeholder="create_booking" spellcheck="false" />
+        </label>
+      </div>
+
+      <div id="controlsIdle" class="btn-row">
+        <button id="btnStart" class="btn btn-primary" type="button">● Start Recording</button>
+      </div>
+
+      <div id="controlsActive" class="btn-row hidden">
+        <button id="btnPause" class="btn btn-secondary" type="button">Pause</button>
+        <button id="btnVerifyPick" class="btn btn-secondary" type="button" title="Click any element on the page to add a verify rule">Verify El</button>
+        <button id="btnStop" class="btn btn-primary" type="button">■ Stop &amp; Review</button>
+      </div>
+
+      <div id="captureModeHint" class="hint-line">Ready to capture HAR + DOM + user steps</div>
+    </section>
+
+    <section class="stats-grid">
+      <div class="stat">
+        <div class="stat-val" id="statRequests">0</div>
+        <div class="stat-lbl">Requests</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val accent" id="statApi">0</div>
+        <div class="stat-lbl">API Calls</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val" id="statSteps">0</div>
+        <div class="stat-lbl">Steps</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val" id="statForms">0</div>
+        <div class="stat-lbl">Forms</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val" id="statPages">0</div>
+        <div class="stat-lbl">Pages</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val" id="statVerify">0</div>
+        <div class="stat-lbl">Verify</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <span>Export &amp; Index</span>
+        <button id="btnClear" class="link-btn" type="button">Clear</button>
+      </div>
+      <div class="btn-row">
+        <button id="btnExportZip" class="btn btn-primary" type="button" disabled>Save .trace.zip</button>
+        <button id="btnExportHar" class="btn btn-secondary" type="button" disabled>Save .har</button>
+      </div>
+      <div class="btn-row" style="margin-top: 8px;">
+        <button id="btnCompile" class="btn btn-green" type="button" disabled>Compile to yaweb</button>
+        <button id="btnOpenReview" class="btn btn-outline" type="button" disabled>Flow Studio ↗</button>
+      </div>
+      <div id="feedbackBox" class="feedback hidden"></div>
+    </section>
+
+    <details class="card settings">
+      <summary class="section-head clickable">
+        <span>Capture Settings</span>
+        <span class="server-pill"><span id="serverDot" class="dot"></span><span id="serverStatus">Checking…</span></span>
+      </summary>
+
+      <div class="settings-body">
+        <label class="field">
+          <span>yaweb Server URL</span>
+          <input id="serverUrlInput" type="url" placeholder="http://localhost:55915" spellcheck="false" />
+        </label>
+
+        <div class="toggle-row">
+          <label for="optRedact">Redact auth headers &amp; passwords</label>
+          <input id="optRedact" type="checkbox" class="switch" checked />
+        </div>
+        <div class="toggle-row">
+          <label for="optStatic">Exclude static assets (js/css/img)</label>
+          <input id="optStatic" type="checkbox" class="switch" checked />
+        </div>
+        <div class="toggle-row" id="cdpRow">
+          <label for="optCdp">Chrome CDP deep network capture</label>
+          <input id="optCdp" type="checkbox" class="switch" checked />
+        </div>
+        <div class="toggle-row">
+          <label for="optHud">Show floating HUD pill on page</label>
+          <input id="optHud" type="checkbox" class="switch" checked />
+        </div>
+        <div class="toggle-row">
+          <label for="optCompileAll">Compile all discovered endpoints</label>
+          <input id="optCompileAll" type="checkbox" class="switch" />
+        </div>
+      </div>
+    </details>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

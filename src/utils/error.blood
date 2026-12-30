@@ -9,7 +9,6 @@ pub enum ErrorKind {
     IdempotencyConflict,
     IdempotencyInProgress,
     Execution,
-    Verification,
     Indexer,
     Auth,
     Vault,
@@ -32,7 +31,6 @@ pub fn error_name(kind: ErrorKind) -> str {
         .IdempotencyConflict => "[IDEMPOTENCY] Conflict",
         .IdempotencyInProgress => "[IDEMPOTENCY] In Progress",
         .Execution => "[RUNNER] Execution Error",
-        .Verification => "[VERIFY] Verification Error",
         .Indexer => "[INDEXER] Error",
         .Auth => "[AUTH] Error",
         .Vault => "[VAULT] Error",
@@ -67,10 +65,6 @@ pub fn idempotency_in_progress_error(msg: str) -> YawebError {
 
 pub fn execution_error(msg: str) -> YawebError {
     YawebError { kind: .Execution, message: msg.clone(), status_code: 502u16 }
-}
-
-pub fn verification_error(msg: str) -> YawebError {
-    YawebError { kind: .Verification, message: msg.clone(), status_code: 422u16 }
 }
 
 pub fn indexer_error(msg: str) -> YawebError {

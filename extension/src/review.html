@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>yaweb Flow Review Studio</title>
+  <link rel="icon" type="image/png" href="icons/icon-32.png" />
+  <link rel="stylesheet" href="review.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div class="hero-box">
+        <div class="sq sq-tl"></div>
+        <h1>yaweb flow studio</h1>
+        <div class="sq sq-br"></div>
+      </div>
+      <p class="hero-sub">Inspect captured network HAR, DOM accessibility snapshots, and user flow steps before exporting or compiling into yaweb.</p>
+    </header>
+
+    <div id="emptyState" class="card empty hidden">
+      <h2>No recorded flow loaded</h2>
+      <p>Click the yaweb toolbar icon on any website and press <b>Start Recording</b>, interact with the page, then stop to inspect and export your trace.</p>
+    </div>
+
+    <div id="workspace" class="hidden">
+      <!-- Top Controls & Export Bar -->
+      <section class="card controls-card">
+        <div class="meta-grid">
+          <label class="field">
+            <span>Target Site Domain</span>
+            <input id="siteInput" type="text" placeholder="example.com" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Action Name (optional snake_case)</span>
+            <input id="actionInput" type="text" placeholder="auto-derived from endpoint" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>yaweb Server URL <span id="serverBadge" class="server-badge">Checking…</span></span>
+            <input id="serverUrlInput" type="url" placeholder="http://localhost:55915" spellcheck="false" />
+          </label>
+        </div>
+
+        <div class="toggles-bar">
+          <label class="check-pill"><input id="optRedact" type="checkbox" checked /> Redact auth &amp; passwords</label>
+          <label class="check-pill"><input id="optStatic" type="checkbox" checked /> Exclude static assets</label>
+          <label class="check-pill"><input id="optCompileAll" type="checkbox" /> Compile all endpoints</label>
+        </div>
+
+        <div class="actions-bar">
+          <button id="btnDownloadZip" class="btn btn-primary" type="button">⬇ Save .trace.zip</button>
+          <button id="btnDownloadHar" class="btn btn-secondary" type="button">⬇ Save .har</button>
+          <button id="btnDownloadAcc" class="btn btn-secondary" type="button">⬇ accessibility.json</button>
+          <button id="btnDownloadFlow" class="btn btn-secondary" type="button">⬇ interactions.json</button>
+          <button id="btnCompile" class="btn btn-green" type="button">⚡ Compile to yaweb Server</button>
+          <a id="dashboardLink" class="btn btn-outline" href="http://localhost:55915/dashboard?key=debug-key" target="_blank" rel="noreferrer">Dashboard ↗</a>
+        </div>
+
+        <div class="cli-box">
+          <code id="cliSnippet">./bin/yaweb-cli compile recording.trace.zip</code>
+          <button id="btnCopyCli" class="btn-mini" type="button">Copy CLI</button>
+        </div>
+
+        <div id="statusBanner" class="banner hidden"></div>
+      </section>
+
+      <!-- Stats Strip -->
+      <section class="stats-strip">
+        <div class="stat-card"><div class="stat-lbl">Selected HAR</div><div class="stat-val accent" id="sHar">0</div></div>
+        <div class="stat-card"><div class="stat-lbl">API Calls</div><div class="stat-val" id="sApi">0</div></div>
+        <div class="stat-card"><div class="stat-lbl">User Steps</div><div class="stat-val" id="sSteps">0</div></div>
+        <div class="stat-card"><div class="stat-lbl">DOM Forms</div><div class="stat-val" id="sForms">0</div></div>
+        <div class="stat-card"><div class="stat-lbl">Pages</div><div class="stat-val" id="sPages">0</div></div>
+        <div class="stat-card"><div class="stat-lbl">Verify Rules</div><div class="stat-val" id="sVerify">0</div></div>
+      </section>
+
+      <!-- Tabs -->
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="network" type="button">Network &amp; HAR</button>
+        <button class="tab" data-tab="flow" type="button">User Flow Steps</button>
+        <button class="tab" data-tab="dom" type="button">DOM &amp; Forms</button>
+        <button class="tab" data-tab="verify" type="button">Verify Rules</button>
+        <button class="tab" data-tab="compiled" type="button">Compiled Manifests <span id="compiledCount" class="pill-count">0</span></button>
+      </nav>
+
+      <!-- Panel: Network & HAR -->
+      <section id="tab-network" class="tab-panel card">
+        <div class="toolbar">
+          <input id="netFilterInput" type="search" placeholder="Filter by URL, method, status, or MIME…" />
+          <label class="check-pill"><input id="netApiOnly" type="checkbox" /> API only</label>
+          <label class="check-pill"><input id="netSameSite" type="checkbox" /> Same site only</label>
+          <button id="btnSelAll" class="btn-mini" type="button">Select Visible</button>
+          <button id="btnSelApi" class="btn-mini" type="button">Select API Only</button>
+          <button id="btnSelNone" class="btn-mini" type="button">Deselect All</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 34px;"></th>
+                <th style="width: 72px;">Method</th>
+                <th style="width: 64px;">Status</th>
+                <th>URL</th>
+                <th style="width: 140px;">MIME</th>
+                <th style="width: 70px;">Time</th>
+                <th style="width: 90px;">Source</th>
+              </tr>
+            </thead>
+            <tbody id="networkTbody"></tbody>
+          </table>
+        </div>
+
+        <div id="reqDetail" class="detail-pane hidden">
+          <div class="detail-head">
+            <strong id="detailTitle" class="mono"></strong>
+            <button id="btnCloseDetail" class="btn-mini" type="button">Close</button>
+          </div>
+          <div class="detail-grid">
+            <div>
+              <h4>Request Headers &amp; Payload</h4>
+              <pre id="detailReq" class="code-view"></pre>
+            </div>
+            <div>
+              <h4>Response Headers &amp; Body</h4>
+              <pre id="detailResp" class="code-view"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel: User Flow Steps -->
+      <section id="tab-flow" class="tab-panel card hidden">
+        <div class="split-2">
+          <div>
+            <h3>Captured Interaction Steps</h3>
+            <p class="sub">Uncheck noisy clicks before exporting. Consecutive typing is automatically coalesced.</p>
+            <div id="stepsList" class="steps-list"></div>
+          </div>
+          <div>
+            <h3>yaweb Browser Fallback Plan Preview</h3>
+            <p class="sub">Embedded in <code>interactions.json</code> and compiled into Playwright fallback steps.</p>
+            <pre id="browserPlanPreview" class="code-view tall"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel: DOM & Forms -->
+      <section id="tab-dom" class="tab-panel card hidden">
+        <h3>Visited Pages</h3>
+        <div id="pagesList" class="pages-list"></div>
+        <h3 style="margin-top: 16px;">Captured Forms (<code>accessibility.json</code>)</h3>
+        <div id="formsList" class="forms-list"></div>
+      </section>
+
+      <!-- Panel: Verify Rules -->
+      <section id="tab-verify" class="tab-panel card hidden">
+        <h3>Verification Hints</h3>
+        <p class="sub">Compiled into <code>verify_rules</code> alongside automatic <code>http_status</code> and JSON marker checks.</p>
+        <div class="add-verify-row">
+          <select id="verifyKind">
+            <option value="dom_selector_visible">dom_selector_visible</option>
+            <option value="url_matches">url_matches</option>
+          </select>
+          <input id="verifyValue" type="text" placeholder="CSS selector (e.g. .confirmation-banner) or URL regex" />
+          <button id="btnAddVerify" class="btn btn-primary" style="flex: 0 0 auto;" type="button">Add Rule</button>
+        </div>
+        <div id="verifyList" class="verify-list"></div>
+      </section>
+
+      <!-- Panel: Compiled Manifests -->
+      <section id="tab-compiled" class="tab-panel card hidden">
+        <div id="compiledEmpty" class="sub">Click <b>Compile to yaweb Server</b> above to compile this flow directly into your local yaweb SQLite database.</div>
+        <div id="compiledResults"></div>
+      </section>
+    </div>
+  </div>
+  <script type="module" src="review.js"></script>
+</body>
+</html>

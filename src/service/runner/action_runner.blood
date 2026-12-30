@@ -40,6 +40,7 @@ pub struct ExecutionResult {
     pub manifest_version: i64,
     pub domain: str,
     pub action_name: str,
+    pub fetch_level: str = "http_public",
     pub execution_mode: str,
     pub verified: bool,
     pub replayed: bool,
@@ -57,6 +58,7 @@ pub fn execution_result_to_json(r: ExecutionResult) -> std.json.Value {
     o.push("manifestVersion", std.json.Value.from_i64(r.manifest_version))
     o.push("domain", std.json.Value.Str { value: r.domain.clone() })
     o.push("actionName", std.json.Value.Str { value: r.action_name.clone() })
+    o.push("fetchLevel", std.json.Value.Str { value: r.fetch_level.clone() })
     o.push("executionMode", std.json.Value.Str { value: r.execution_mode.clone() })
     o.push("verified", std.json.Value.Bool { value: r.verified })
     o.push("replayed", std.json.Value.Bool { value: r.replayed })
@@ -82,6 +84,7 @@ priv fn parse_cached_result(raw_json: str) -> ExecutionResult fails { yaweb.util
         manifest_version: if v.get_view("manifestVersion") is .Some(x) { x.as_i64() ?? 1i64 } else { 1i64 },
         domain: if v.get_view("domain") is .Some(x) { x.as_str() ?? "" } else { "" },
         action_name: if v.get_view("actionName") is .Some(x) { x.as_str() ?? "" } else { "" },
+        fetch_level: if v.get_view("fetchLevel") is .Some(x) { x.as_str() ?? "http_public" } else { "http_public" },
         execution_mode: if v.get_view("executionMode") is .Some(x) { x.as_str() ?? "api" } else { "api" },
         verified: if v.get_view("verified") is .Some(x) { x.as_bool() ?? false } else { false },
         replayed: true,
@@ -90,6 +93,88 @@ priv fn parse_cached_result(raw_json: str) -> ExecutionResult fails { yaweb.util
         verify_details: v.get("verifyDetails") catch { _ => std.json.object().finish() },
         signature: if v.get_view("signature") is .Some(x) { x.as_str() ?? "" } else { "" },
         error_message: err_msg,
+    }
+}
+
+pub struct ResolvedSiteCredentials {
+    pub creds: Option<yaweb.service.runner.http_executor.AuthCredentials>,
+    pub used_vault_ids: Vec<str>,
+    pub has_cookie: bool,
+    pub has_authorization: bool,
+}
+
+pub fn resolve_site_credentials(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    site_id: str,
+    caller_creds: Option<yaweb.service.runner.http_executor.AuthCredentials>,
+    vault_key: str,
+) -> ResolvedSiteCredentials needs { std.sys.Fs, std.sys.Clock } {
+    let merged = match caller_creds {
+        .Some(c) => c.clone(),
+        .None => yaweb.service.runner.http_executor.AuthCredentials {},
+    }
+    let used_ids: Vec<str> = Vec.new()
+
+    // Populate missing cookie from site_credentials vault
+    if merged.cookie.is_empty() && merged.encrypted_cookie.is_empty() {
+        let cookie_row_opt = yaweb.db.queries.get_active_site_credential(mut handle, site_id, "cookie") catch { _ => .None }
+        if cookie_row_opt is .Some(row) {
+            let dec = yaweb.utils.crypto.decrypt_vault_secret(row.encrypted_value, vault_key) catch { _ => "" }
+            if !dec.is_empty() {
+                merged.cookie = dec
+                used_ids.push(row.id)
+            }
+        }
+    }
+
+    // Populate missing Authorization header / bearer token from site_credentials vault
+    if merged.authorization_header.is_empty() && merged.bearer_token.is_empty() {
+        let auth_row_opt = yaweb.db.queries.get_active_site_credential(mut handle, site_id, "authorization") catch { _ => .None }
+        if auth_row_opt is .Some(row) {
+            let dec = yaweb.utils.crypto.decrypt_vault_secret(row.encrypted_value, vault_key) catch { _ => "" }
+            if !dec.is_empty() {
+                let hdr_name = if row.header_name.is_empty() { "Authorization" } else { row.header_name.clone() }
+                let scheme = row.auth_scheme ?? ""
+                let val = if !scheme.is_empty() && !dec.starts_with("$scheme ") && !dec.contains(" ") {
+                    "$scheme $dec"
+                } else {
+                    dec
+                }
+                merged.authorization_header = val
+                merged.authorization_header_name = hdr_name
+                used_ids.push(row.id)
+            }
+        }
+    }
+
+    // Populate missing API key from site_credentials vault
+    if merged.api_key.is_empty() {
+        let key_row_opt = yaweb.db.queries.get_active_site_credential(mut handle, site_id, "api_key") catch { _ => .None }
+        if key_row_opt is .Some(row) {
+            let dec = yaweb.utils.crypto.decrypt_vault_secret(row.encrypted_value, vault_key) catch { _ => "" }
+            if !dec.is_empty() {
+                merged.api_key = dec
+                if !row.header_name.is_empty() {
+                    merged.api_key_header = row.header_name.clone()
+                }
+                used_ids.push(row.id)
+            }
+        }
+    }
+
+    let has_cookie = !merged.cookie.is_empty() || !merged.encrypted_cookie.is_empty()
+    let has_auth = !merged.authorization_header.is_empty() || !merged.bearer_token.is_empty() || !merged.api_key.is_empty()
+    let creds_opt: Option<yaweb.service.runner.http_executor.AuthCredentials> = if has_cookie || has_auth {
+        Option.Some(merged)
+    } else {
+        Option.None
+    }
+
+    ResolvedSiteCredentials {
+        creds: creds_opt,
+        used_vault_ids: move used_ids,
+        has_cookie: has_cookie,
+        has_authorization: has_auth,
     }
 }
 
@@ -120,7 +205,13 @@ pub fn execute_action(
     mut handle: yaweb.db.client.DatabaseHandle,
     cfg: RunnerConfig,
     req: ExecuteActionRequest,
-) -> ExecutionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client } fails { yaweb.utils.error.YawebError } {
+) -> ExecutionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.Client, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_detail = if !req.domain.is_empty() { "${req.domain}.${req.action_name}" } else { req.manifest_id.clone() }
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.runner.action_runner", "execute_action", "src/service/runner/action_runner.blood", "runner")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.runner.action_runner", "execute_action", "src/service/runner/action_runner.blood", "runner", mon_start, mon_ok, mon_detail)
+    }
     let logger = yaweb.utils.logger.new("RUNNER", .Info, true)
     let mws = resolve_manifest(mut handle, req)?
     let manifest = mws.manifest
@@ -137,6 +228,31 @@ pub fn execute_action(
         if req.approval_token.is_empty() || req.approval_token != cfg.approval_token {
             fail yaweb.utils.error.approval_required_error("Action '${manifest.action_name}' has side_effect 'write_irreversible' and requires a valid approval token")
         }
+    }
+
+    // 2b. Resolve & pre-check required cookies / authorization headers from site_credentials vault
+    let resolved_auth = resolve_site_credentials(
+        mut handle,
+        site.id,
+        req.credentials,
+        cfg.signing_secret,
+    )
+    if manifest.needs_cookie && !resolved_auth.has_cookie {
+        fail yaweb.utils.error.auth_error(
+            "Action '${site.domain}.${manifest.action_name}' requires a site Cookie (cookies: ${manifest.cookie_names_json}) but no active cookie is stored. Use Auth MCP (/mcp/auth or yaweb-auth-mcp) tools 'capture_site_auth' or 'set_site_auth' for '${site.domain}'."
+        )
+    }
+    if manifest.needs_authorization && !resolved_auth.has_authorization {
+        let req_hdr = manifest.auth_header_name ?? "Authorization"
+        let req_scheme = manifest.auth_scheme ?? "Bearer"
+        fail yaweb.utils.error.auth_error(
+            "Action '${site.domain}.${manifest.action_name}' requires '$req_hdr' ($req_scheme) authorization but no active credential is stored. Use Auth MCP (/mcp/auth or yaweb-auth-mcp) tools 'set_site_auth' or 'capture_site_auth' for '${site.domain}'."
+        )
+    }
+    if manifest.requires_auth && !manifest.needs_cookie && !manifest.needs_authorization && !resolved_auth.has_cookie && !resolved_auth.has_authorization {
+        fail yaweb.utils.error.auth_error(
+            "Action '${site.domain}.${manifest.action_name}' requires authentication for '${site.domain}'. Use Auth MCP (/mcp/auth) tool 'check_site_auth' / 'set_site_auth' / 'capture_site_auth'."
+        )
     }
 
     let actor_id = if req.actor_id.trim().is_empty() { "anonymous" } else { req.actor_id.clone() }
@@ -160,6 +276,7 @@ pub fn execute_action(
         )?
         match lock {
             .Completed { response_json } => {
+                mon_ok = true
                 return parse_cached_result(response_json)?
             },
             .Acquired => {
@@ -191,12 +308,18 @@ pub fn execute_action(
     let final_url = ""
     let snapshot = std.json.Value.Null
 
-    if plan_kind == "http" {
+    // Fast-path selection: prefer direct HTTP/cURL whenever curl_viable or preferred_executor == "http";
+    // skip wasted HTTP attempt only when the DB explicitly knows needs_browser && !curl_viable and has a browser plan/fallback.
+    let skip_http_for_browser = plan_kind == "http"
+        && manifest.needs_browser
+        && !manifest.curl_viable
+        && plan.get_view("fallback") is .Some(_)
+
+    if plan_kind == "http" && !skip_http_for_browser {
         let http_res = yaweb.service.runner.http_executor.execute_http_plan(
-            plan.clone(),
-            validated_input.clone(),
-            site.auth_type,
-            req.credentials,
+            plan,
+            validated_input,
+            resolved_auth.creds,
             cfg.signing_secret,
             cfg.default_timeout_ms,
         )
@@ -206,6 +329,7 @@ pub fn execute_action(
         data = if http_res.has_json { http_res.json.clone() } else { std.json.Value.Str { value: http_res.text.clone() } }
 
         let empty_dom: Map<str, yaweb.service.runner.verifier.DomCheckOutcome> = Map.new()
+        let ver_start = yaweb.service.monitor.PerfMonitor.enter("service.runner.verifier", "verify_rules", "src/service/runner/verifier.blood", "runner")
         let ver = yaweb.service.runner.verifier.verify_rules(
             manifest.verify_rules_json,
             http_res.status,
@@ -214,6 +338,7 @@ pub fn execute_action(
             empty_dom,
             false,
         )
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.runner.verifier", "verify_rules", "src/service/runner/verifier.blood", "runner", ver_start, ver.verified, mon_detail)
         rules_json = ver.rules_json
         verified = http_res.error is .None && ver.verified
         error_message = match http_res.error {
@@ -221,8 +346,24 @@ pub fn execute_action(
             .None => ver.failure_summary,
         }
 
-        // API-first fallback to blood-browser on drift or error
-        if !verified && plan.get_view("fallback") is .Some(_) {
+        if verified && !resolved_auth.used_vault_ids.is_empty() {
+            for ci in 0..resolved_auth.used_vault_ids.len() {
+                yaweb.db.queries.touch_site_credential_verified(mut handle, resolved_auth.used_vault_ids[ci])
+            }
+        }
+
+        let got_auth_challenge = http_res.status == .Some(401u64)
+            || (http_res.status == .Some(403u64) && !http_res.www_authenticate.is_empty())
+        if !verified && got_auth_challenge {
+            if !resolved_auth.used_vault_ids.is_empty() {
+                let _ = yaweb.db.queries.mark_site_credential_status(mut handle, site.id, "all", "expired") catch { _ => () }
+            }
+            let base_err = error_message ?? "HTTP 401/403 authentication required"
+            error_message = .Some("$base_err (Refresh site cookie/authorization via Auth MCP /mcp/auth for '${site.domain}')")
+        }
+
+        // API-first fallback to blood-browser on drift or error (skip browser fallback on pure 401 auth failure)
+        if !verified && !got_auth_challenge && plan.get_view("fallback") is .Some(_) {
             fallback_used = true
             fallback_reason = error_message ?? "Primary HTTP execution failed verification"
             yaweb.utils.logger.warn(logger, "HTTP drift for ${site.domain}.${manifest.action_name} ($fallback_reason); falling back to blood-browser")
@@ -248,8 +389,13 @@ pub fn execute_action(
             }
         }
     } else {
+        let browser_plan = if skip_http_for_browser {
+            plan.get("fallback") catch { _ => plan.clone() }
+        } else {
+            plan.clone()
+        }
         let bw_res = yaweb.service.runner.browser_executor.execute_browser_plan(
-            plan,
+            browser_plan,
             validated_input.clone(),
             manifest.verify_rules_json,
             cfg.default_timeout_ms,
@@ -340,6 +486,7 @@ pub fn execute_action(
         manifest_version: manifest.version,
         domain: site.domain,
         action_name: manifest.action_name,
+        fetch_level: yaweb.lib.manifest_schema.fetch_level_to_str(manifest.fetch_level),
         execution_mode: execution_mode,
         verified: verified,
         replayed: false,
@@ -355,5 +502,6 @@ pub fn execute_action(
         yaweb.db.queries.complete_idempotency_key(mut handle, idem_key, encoded)?
     }
 
+    mon_ok = verified
     result
 }

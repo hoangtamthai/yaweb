@@ -1,0 +1,616 @@
+namespace yaweb.service.monitor
+
+const SAMPLE_WINDOW: u64 = 128u64
+const MAX_SLOW_EVENTS: u64 = 64u64
+
+pub struct ModuleStats {
+    pub module: str,
+    pub source_file: str,
+    pub category: str,
+    pub calls: u64,
+    pub errors: u64,
+    pub in_flight: i64,
+    pub total_us: u64,
+    pub min_us: u64,
+    pub max_us: u64,
+    pub last_us: u64,
+    pub slow_calls: u64,
+    pub samples_us: Vec<u64>,
+    pub sample_cursor: u64,
+    pub last_op: str,
+    pub last_seen_at: str,
+}
+
+pub struct SlowEvent {
+    pub timestamp: str,
+    pub module: str,
+    pub op: str,
+    pub source_file: str,
+    pub category: str,
+    pub duration_us: u64,
+    pub ok: bool,
+    pub detail: str,
+}
+
+pub struct MonitorState {
+    pub started_at: str,
+    pub started_mono_ns: u64,
+    pub slow_threshold_ms: u64,
+    pub log_slow_warnings: bool,
+    pub total_requests: u64,
+    pub total_spans: u64,
+    pub total_slow_events: u64,
+    pub module_index: Map<str, u64>,
+    pub modules: Vec<ModuleStats>,
+    pub slow_events: Vec<SlowEvent>,
+    pub slow_cursor: u64,
+}
+
+pub fn open_monitor(
+    slow_threshold_ms: u64 = yaweb.utils.constant.DEFAULT_MONITOR_SLOW_MS,
+    log_slow_warnings: bool = true,
+) -> std.sync.Shared<std.sync.Mutex<MonitorState>> needs { std.sys.Clock } {
+    let threshold = if slow_threshold_ms == 0u64 { yaweb.utils.constant.DEFAULT_MONITOR_SLOW_MS } else { slow_threshold_ms }
+    let state = MonitorState {
+        started_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        started_mono_ns: std.sys.Clock.now(),
+        slow_threshold_ms: threshold,
+        log_slow_warnings: log_slow_warnings,
+        total_requests: 0u64,
+        total_spans: 0u64,
+        total_slow_events: 0u64,
+        module_index: Map.new(),
+        modules: Vec.new(),
+        slow_events: Vec.new(),
+        slow_cursor: 0u64,
+    }
+    std.sync.Shared.new_mutex(move state)
+}
+
+pub fn close_monitor(move m: std.sync.Shared<std.sync.Mutex<MonitorState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+pub fn us_to_ms(us: u64) -> f64 {
+    let hundredths = (us + 5u64) / 10u64
+    hundredths.to_f64() / 100.0
+}
+
+pub fn format_server_timing(module: str, duration_us: u64) -> str {
+    let ms = us_to_ms(duration_us)
+    "yaweb;dur=$ms;desc=\"$module\""
+}
+
+priv fn ensure_module_slot(
+    mut st: MonitorState,
+    module: str,
+    op: str,
+    source_file: str,
+    category: str,
+) -> u64 {
+    if st.module_index.lookup(module) is .Some(idx) {
+        if !op.is_empty() {
+            st.modules[idx].last_op = op.clone()
+        }
+        return idx
+    }
+    let idx = st.modules.len()
+    st.module_index.insert(module.clone(), idx)
+    st.modules.push(ModuleStats {
+        module: module.clone(),
+        source_file: source_file.clone(),
+        category: category.clone(),
+        calls: 0u64,
+        errors: 0u64,
+        in_flight: 0i64,
+        total_us: 0u64,
+        min_us: std.u64.MAX,
+        max_us: 0u64,
+        last_us: 0u64,
+        slow_calls: 0u64,
+        samples_us: Vec.new(),
+        sample_cursor: 0u64,
+        last_op: op.clone(),
+        last_seen_at: "",
+    })
+    idx
+}
+
+priv fn record_completed_span(
+    mut st: MonitorState,
+    module: str,
+    op: str,
+    source_file: str,
+    category: str,
+    duration_us: u64,
+    ok: bool,
+    detail: str,
+    now_iso: str,
+    decrement_in_flight: bool,
+) -> bool {
+    let idx = ensure_module_slot(mut st, module, op, source_file, category)
+    st.total_spans += 1u64
+
+    if decrement_in_flight && st.modules[idx].in_flight > 0i64 {
+        st.modules[idx].in_flight -= 1i64
+    }
+    st.modules[idx].calls += 1u64
+    if !ok {
+        st.modules[idx].errors += 1u64
+    }
+    st.modules[idx].total_us += duration_us
+    if duration_us < st.modules[idx].min_us {
+        st.modules[idx].min_us = duration_us
+    }
+    if duration_us > st.modules[idx].max_us {
+        st.modules[idx].max_us = duration_us
+    }
+    st.modules[idx].last_us = duration_us
+    if !op.is_empty() {
+        st.modules[idx].last_op = op.clone()
+    }
+    st.modules[idx].last_seen_at = now_iso.clone()
+
+    if st.modules[idx].samples_us.len() < SAMPLE_WINDOW {
+        st.modules[idx].samples_us.push(duration_us)
+    } else {
+        let cur = st.modules[idx].sample_cursor
+        st.modules[idx].samples_us[cur] = duration_us
+        st.modules[idx].sample_cursor = (cur + 1u64) % SAMPLE_WINDOW
+    }
+
+    let threshold_us = st.slow_threshold_ms * 1000u64
+    let is_slow = duration_us >= threshold_us
+    if is_slow {
+        st.modules[idx].slow_calls += 1u64
+        st.total_slow_events += 1u64
+        let ev = SlowEvent {
+            timestamp: now_iso.clone(),
+            module: module.clone(),
+            op: op.clone(),
+            source_file: source_file.clone(),
+            category: category.clone(),
+            duration_us: duration_us,
+            ok: ok,
+            detail: detail.clone(),
+        }
+        if st.slow_events.len() < MAX_SLOW_EVENTS {
+            st.slow_events.push(move ev)
+        } else {
+            st.slow_events[st.slow_cursor] = move ev
+            st.slow_cursor = (st.slow_cursor + 1u64) % MAX_SLOW_EVENTS
+        }
+    }
+
+    is_slow
+}
+
+priv fn percentile_us(samples: Vec<u64>, pct: u64) -> u64 {
+    let n = samples.len()
+    if n == 0u64 { return 0u64 }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        sorted.push(samples[i])
+    }
+    sorted.sort()
+    let rank = (pct * n + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    sorted[idx]
+}
+
+priv fn module_suggestion(module: str, source_file: str, category: str) -> str {
+    if module == "db.mutex_wait" {
+        return "High SQLite mutex wait — move slow I/O out of db_mutex or use stateless/read paths in $source_file"
+    }
+    if module == "api.sites_overview" {
+        return "Per-site route/manifest/auth queries — batch SQL joins or cache overview in $source_file"
+    }
+    if module == "service.runner.browser_executor" || module == "utils.browser.eval_page" {
+        return "Subprocess blood-browser launch overhead — prefer direct HTTP/cURL fast-path or pool browser sessions in $source_file"
+    }
+    if module == "service.runner.http_executor" {
+        return "Upstream HTTP latency — tune timeoutMs, connection reuse, or upstream caching in $source_file"
+    }
+    if module == "service.indexer.prober" {
+        return "Sequential live route probes — parallelize probe_route calls or tighten timeoutMs in $source_file"
+    }
+    if module == "service.indexer.compiler" {
+        return "Trace ZIP/HAR parsing cost — skip oversized bodies or stream JSON in $source_file"
+    }
+    if module == "service.canary.canary" {
+        return "Temp DB snapshot + sequential read checks — run checks concurrently or shorten window in $source_file"
+    }
+    if module == "router.dashboard" {
+        return "Dashboard runs multiple full-table reads — cache stats or paginate queries in $source_file"
+    }
+    if category == "db" {
+        return "Slow SQLite query — inspect query plan and add covering indexes in db/schema.sql & $source_file"
+    }
+    if category == "mcp" {
+        return "MCP catalog rebuild or tool dispatch overhead — cache published catalog between writes in $source_file"
+    }
+    "Profile hot loops and blocking I/O in $source_file"
+}
+
+struct ModuleSnapshot {
+    module: str,
+    source_file: str,
+    category: str,
+    calls: u64,
+    errors: u64,
+    in_flight: i64,
+    total_us: u64,
+    avg_us: u64,
+    min_us: u64,
+    max_us: u64,
+    last_us: u64,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    slow_calls: u64,
+    share_pct: f64,
+    status: str,
+    severity_rank: u64,
+    last_op: str,
+    last_seen_at: str,
+    suggestion: str,
+}
+
+priv fn sort_key(m: ModuleSnapshot, sort_by: str) -> u64 {
+    match sort_by {
+        "avg" => m.avg_us,
+        "max" => m.max_us,
+        "total" => m.total_us,
+        "slow" => m.slow_calls * 1_000_000u64 + m.p95_us,
+        "calls" => m.calls,
+        "errors" => m.errors * 1_000_000u64 + m.p95_us,
+        _ => m.p95_us,
+    }
+}
+
+priv fn module_snapshot_to_json(m: ModuleSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("module", std.json.Value.Str { value: m.module.clone() })
+    o.push("sourceFile", std.json.Value.Str { value: m.source_file.clone() })
+    o.push("category", std.json.Value.Str { value: m.category.clone() })
+    o.push("calls", std.json.Value.from_u64(m.calls))
+    o.push("errors", std.json.Value.from_u64(m.errors))
+    o.push("inFlight", std.json.Value.from_i64(m.in_flight))
+    o.push("avgMs", std.json.Value.from_f64(us_to_ms(m.avg_us)))
+    o.push("p50Ms", std.json.Value.from_f64(us_to_ms(m.p50_us)))
+    o.push("p95Ms", std.json.Value.from_f64(us_to_ms(m.p95_us)))
+    o.push("p99Ms", std.json.Value.from_f64(us_to_ms(m.p99_us)))
+    o.push("minMs", std.json.Value.from_f64(us_to_ms(m.min_us)))
+    o.push("maxMs", std.json.Value.from_f64(us_to_ms(m.max_us)))
+    o.push("lastMs", std.json.Value.from_f64(us_to_ms(m.last_us)))
+    o.push("totalMs", std.json.Value.from_f64(us_to_ms(m.total_us)))
+    o.push("sharePct", std.json.Value.from_f64(m.share_pct))
+    o.push("slowCalls", std.json.Value.from_u64(m.slow_calls))
+    o.push("status", std.json.Value.Str { value: m.status.clone() })
+    o.push("lastOp", std.json.Value.Str { value: m.last_op.clone() })
+    o.push("lastSeenAt", std.json.Value.Str { value: m.last_seen_at.clone() })
+    o.push("suggestion", std.json.Value.Str { value: m.suggestion.clone() })
+    o.finish()
+}
+
+priv fn build_snapshot_json(
+    st: MonitorState,
+    now_mono_ns: u64,
+    now_iso: str,
+    sort_by: str,
+    threshold_override_ms: u64,
+) -> str {
+    let threshold_ms = if threshold_override_ms > 0u64 { threshold_override_ms } else { st.slow_threshold_ms }
+    let threshold_us = threshold_ms * 1000u64
+    let warn_us = threshold_us / 2u64
+    let critical_us = threshold_us * 5u64
+
+    let grand_total_us: u64 = 0u64
+    let total_in_flight: i64 = 0i64
+    let total_errors: u64 = 0u64
+    for i in 0..st.modules.len() {
+        grand_total_us += st.modules[i].total_us
+        total_in_flight += st.modules[i].in_flight
+        total_errors += st.modules[i].errors
+    }
+
+    let snaps: Vec<ModuleSnapshot> = Vec.with_capacity(st.modules.len())
+    let slow_modules_count: u64 = 0u64
+    let critical_modules_count: u64 = 0u64
+
+    for i in 0..st.modules.len() {
+        let m = st.modules[i]
+        let avg_us = if m.calls > 0u64 { m.total_us / m.calls } else { 0u64 }
+        let min_us = if m.calls > 0u64 && m.min_us != std.u64.MAX { m.min_us } else { 0u64 }
+        let p50 = percentile_us(m.samples_us, 50u64)
+        let p95 = percentile_us(m.samples_us, 95u64)
+        let p99 = percentile_us(m.samples_us, 99u64)
+        let share_pct = if grand_total_us > 0u64 {
+            let pct = (m.total_us.to_f64() / grand_total_us.to_f64()) * 100.0
+            (pct * 10.0).to_i64().to_f64() / 10.0
+        } else {
+            0.0
+        }
+
+        let slow_in_window: u64 = 0u64
+        for si in 0..m.samples_us.len() {
+            if m.samples_us[si] >= threshold_us {
+                slow_in_window += 1u64
+            }
+        }
+        let eff_slow_calls = if threshold_override_ms > 0u64 { slow_in_window } else { m.slow_calls }
+
+        let (status, sev_rank) = if p95 >= critical_us || m.max_us >= critical_us * 2u64 {
+            critical_modules_count += 1u64
+            slow_modules_count += 1u64
+            ("critical", 3u64)
+        } else if p95 >= threshold_us || avg_us >= threshold_us || eff_slow_calls > 0u64 {
+            slow_modules_count += 1u64
+            ("slow", 2u64)
+        } else if p95 >= warn_us || m.max_us >= threshold_us {
+            ("warn", 1u64)
+        } else {
+            ("ok", 0u64)
+        }
+
+        snaps.push(ModuleSnapshot {
+            module: m.module.clone(),
+            source_file: m.source_file.clone(),
+            category: m.category.clone(),
+            calls: m.calls,
+            errors: m.errors,
+            in_flight: m.in_flight,
+            total_us: m.total_us,
+            avg_us: avg_us,
+            min_us: min_us,
+            max_us: m.max_us,
+            last_us: m.last_us,
+            p50_us: p50,
+            p95_us: p95,
+            p99_us: p99,
+            slow_calls: eff_slow_calls,
+            share_pct: share_pct,
+            status: status,
+            severity_rank: sev_rank,
+            last_op: m.last_op.clone(),
+            last_seen_at: m.last_seen_at.clone(),
+            suggestion: module_suggestion(m.module, m.source_file, m.category),
+        })
+    }
+
+    // Insertion sort indices descending by chosen sort key (tie-break: max_us, total_us)
+    let order: Vec<u64> = Vec.with_capacity(snaps.len())
+    for k in 0..snaps.len() {
+        order.push(k)
+    }
+    let i: u64 = 1u64
+    while i < order.len() {
+        let cur_idx = order[i]
+        let cur_k = sort_key(snaps[cur_idx], sort_by)
+        let cur_max = snaps[cur_idx].max_us
+        let cur_tot = snaps[cur_idx].total_us
+        let j = i
+        while j > 0u64 {
+            let prev_idx = order[j - 1u64]
+            let prev_k = sort_key(snaps[prev_idx], sort_by)
+            let prev_max = snaps[prev_idx].max_us
+            let prev_tot = snaps[prev_idx].total_us
+            let better = cur_k > prev_k
+                || (cur_k == prev_k && cur_max > prev_max)
+                || (cur_k == prev_k && cur_max == prev_max && cur_tot > prev_tot)
+            if !better { break }
+            order[j] = prev_idx
+            j -= 1u64
+        }
+        order[j] = cur_idx
+        i += 1u64
+    }
+
+    let mod_vals: Vec<std.json.Value> = Vec.with_capacity(order.len())
+    let bottleneck_vals: Vec<std.json.Value> = Vec.new()
+    for pos in 0..order.len() {
+        let s_idx = order[pos]
+        let jv = module_snapshot_to_json(snaps[s_idx])
+        if snaps[s_idx].severity_rank >= 1u64 && bottleneck_vals.len() < 5u64 {
+            bottleneck_vals.push(jv.clone())
+        }
+        mod_vals.push(jv)
+    }
+
+    // Order slow events newest first
+    let ev_vals: Vec<std.json.Value> = Vec.with_capacity(st.slow_events.len())
+    let ev_len = st.slow_events.len()
+    if ev_len > 0u64 {
+        let newest = if ev_len < MAX_SLOW_EVENTS {
+            ev_len - 1u64
+        } else if st.slow_cursor == 0u64 {
+            MAX_SLOW_EVENTS - 1u64
+        } else {
+            st.slow_cursor - 1u64
+        }
+        for step in 0..ev_len {
+            let pos = (newest + ev_len - step) % ev_len
+            let ev = st.slow_events[pos]
+            let eo = std.json.object()
+            eo.push("timestamp", std.json.Value.Str { value: ev.timestamp.clone() })
+            eo.push("module", std.json.Value.Str { value: ev.module.clone() })
+            eo.push("op", std.json.Value.Str { value: ev.op.clone() })
+            eo.push("sourceFile", std.json.Value.Str { value: ev.source_file.clone() })
+            eo.push("category", std.json.Value.Str { value: ev.category.clone() })
+            eo.push("durationMs", std.json.Value.from_f64(us_to_ms(ev.duration_us)))
+            eo.push("ok", std.json.Value.Bool { value: ev.ok })
+            eo.push("detail", std.json.Value.Str { value: ev.detail.clone() })
+            ev_vals.push(eo.finish())
+        }
+    }
+
+    let uptime_ms = if now_mono_ns >= st.started_mono_ns {
+        (now_mono_ns - st.started_mono_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+
+    let health = if critical_modules_count > 0u64 {
+        "bottlenecked"
+    } else if slow_modules_count > 0u64 {
+        "degraded"
+    } else {
+        "healthy"
+    }
+
+    let summary = std.json.object()
+    summary.push("health", std.json.Value.Str { value: health })
+    summary.push("startedAt", std.json.Value.Str { value: st.started_at.clone() })
+    summary.push("capturedAt", std.json.Value.Str { value: now_iso.clone() })
+    summary.push("uptimeMs", std.json.Value.from_u64(uptime_ms))
+    summary.push("slowThresholdMs", std.json.Value.from_u64(threshold_ms))
+    summary.push("sortBy", std.json.Value.Str { value: if sort_by.is_empty() { "p95" } else { sort_by.clone() } })
+    summary.push("trackedModules", std.json.Value.from_u64(snaps.len()))
+    summary.push("slowModules", std.json.Value.from_u64(slow_modules_count))
+    summary.push("criticalModules", std.json.Value.from_u64(critical_modules_count))
+    summary.push("totalRequests", std.json.Value.from_u64(st.total_requests))
+    summary.push("totalSpans", std.json.Value.from_u64(st.total_spans))
+    summary.push("totalErrors", std.json.Value.from_u64(total_errors))
+    summary.push("totalSlowEvents", std.json.Value.from_u64(st.total_slow_events))
+    summary.push("inFlight", std.json.Value.from_i64(total_in_flight))
+    if !order.is_empty() {
+        let top_idx = order[0]
+        summary.push("slowestModule", std.json.Value.Str { value: snaps[top_idx].module.clone() })
+        summary.push("slowestSourceFile", std.json.Value.Str { value: snaps[top_idx].source_file.clone() })
+        summary.push("slowestP95Ms", std.json.Value.from_f64(us_to_ms(snaps[top_idx].p95_us)))
+    } else {
+        summary.push("slowestModule", std.json.Value.Null)
+        summary.push("slowestSourceFile", std.json.Value.Null)
+        summary.push("slowestP95Ms", std.json.Value.from_f64(0.0))
+    }
+
+    let root = std.json.object()
+    root.push("enabled", std.json.Value.Bool { value: true })
+    root.push("summary", summary.finish())
+    root.push("bottlenecks", std.json.Value.List { items: bottleneck_vals.items })
+    root.push("modules", std.json.Value.List { items: mod_vals.items })
+    root.push("slowEvents", std.json.Value.List { items: ev_vals.items })
+    root.finish().encode()
+}
+
+pub shareable service PerfMonitor default PerfMonitor.Noop {
+    fn enter(module: str, op: str, source_file: str, category: str) -> u64;
+    fn finish(module: str, op: str, source_file: str, category: str, start_ns: u64, ok: bool, detail: str) -> u64;
+    fn record_span(module: str, op: str, source_file: str, category: str, duration_ns: u64, ok: bool, detail: str);
+    fn record_http_request();
+    fn snapshot_json(sort_by: str, threshold_override_ms: u64) -> str;
+    fn reset();
+    fn set_slow_threshold_ms(ms: u64) -> u64;
+}
+
+pub layer PerfMonitor.Noop: PerfMonitor {
+    fn enter(_module: str, _op: str, _source_file: str, _category: str) -> u64 {
+        0u64
+    }
+
+    fn finish(_module: str, _op: str, _source_file: str, _category: str, _start_ns: u64, _ok: bool, _detail: str) -> u64 {
+        0u64
+    }
+
+    fn record_span(_module: str, _op: str, _source_file: str, _category: str, _duration_ns: u64, _ok: bool, _detail: str) {}
+
+    fn record_http_request() {}
+
+    fn snapshot_json(_sort_by: str, _threshold_override_ms: u64) -> str {
+        r#"{"enabled":false,"summary":{"health":"healthy","trackedModules":0,"slowModules":0,"criticalModules":0,"totalRequests":0,"totalSpans":0,"totalErrors":0,"totalSlowEvents":0,"inFlight":0},"bottlenecks":[],"modules":[],"slowEvents":[]}"#
+    }
+
+    fn reset() {}
+
+    fn set_slow_threshold_ms(ms: u64) -> u64 {
+        ms
+    }
+}
+
+pub layer PerfMonitor.Live(move mon: std.sync.Shared<std.sync.Mutex<MonitorState>>): PerfMonitor needs { std.sys.Clock, std.sys.Stdio } {
+    fn enter(module: str, op: str, source_file: str, category: str) -> u64 {
+        let now_ns = std.sys.Clock.now()
+        mon.with_mutex { mut st =>
+            let idx = ensure_module_slot(mut st, module, op, source_file, category)
+            st.modules[idx].in_flight += 1i64
+        }
+        now_ns
+    }
+
+    fn finish(module: str, op: str, source_file: str, category: str, start_ns: u64, ok: bool, detail: str) -> u64 {
+        let end_ns = std.sys.Clock.now()
+        let dur_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+        let dur_us = dur_ns / 1000u64
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let should_warn = false
+        let threshold_ms: u64 = 100u64
+        mon.with_mutex { mut st =>
+            threshold_ms = st.slow_threshold_ms
+            let is_slow = record_completed_span(mut st, module, op, source_file, category, dur_us, ok, detail, now_iso, true)
+            should_warn = is_slow && st.log_slow_warnings
+        }
+        if should_warn {
+            let logger = yaweb.utils.logger.new("MONITR", .Info, true)
+            let ms = us_to_ms(dur_us)
+            let extra = if detail.is_empty() { "" } else { " ($detail)" }
+            yaweb.utils.logger.warn(logger, "SLOW $module.$op took ${ms}ms (>= ${threshold_ms}ms) -> $source_file$extra")
+        }
+        dur_us
+    }
+
+    fn record_span(module: str, op: str, source_file: str, category: str, duration_ns: u64, ok: bool, detail: str) {
+        let dur_us = duration_ns / 1000u64
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let should_warn = false
+        let threshold_ms: u64 = 100u64
+        mon.with_mutex { mut st =>
+            threshold_ms = st.slow_threshold_ms
+            let is_slow = record_completed_span(mut st, module, op, source_file, category, dur_us, ok, detail, now_iso, false)
+            should_warn = is_slow && st.log_slow_warnings
+        }
+        if should_warn {
+            let logger = yaweb.utils.logger.new("MONITR", .Info, true)
+            let ms = us_to_ms(dur_us)
+            let extra = if detail.is_empty() { "" } else { " ($detail)" }
+            yaweb.utils.logger.warn(logger, "SLOW $module.$op took ${ms}ms (>= ${threshold_ms}ms) -> $source_file$extra")
+        }
+    }
+
+    fn record_http_request() {
+        mon.with_mutex { mut st =>
+            st.total_requests += 1u64
+        }
+    }
+
+    fn snapshot_json(sort_by: str, threshold_override_ms: u64) -> str {
+        let now_mono = std.sys.Clock.now()
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        mon.with_mutex { st =>
+            build_snapshot_json(st, now_mono, now_iso, sort_by, threshold_override_ms)
+        }
+    }
+
+    fn reset() {
+        let now_mono = std.sys.Clock.now()
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        mon.with_mutex { mut st =>
+            st.started_at = now_iso
+            st.started_mono_ns = now_mono
+            st.total_requests = 0u64
+            st.total_spans = 0u64
+            st.total_slow_events = 0u64
+            st.module_index = Map.new()
+            st.modules = Vec.new()
+            st.slow_events = Vec.new()
+            st.slow_cursor = 0u64
+        }
+    }
+
+    fn set_slow_threshold_ms(ms: u64) -> u64 {
+        let clamped = if ms < 1u64 { 1u64 } else if ms > 60000u64 { 60000u64 } else { ms }
+        mon.with_mutex { mut st =>
+            st.slow_threshold_ms = clamped
+        }
+        clamped
+    }
+}

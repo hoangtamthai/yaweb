@@ -1,7 +1,7 @@
 namespace yaweb.service.canary.canary_tests
 
 test "runs read-only canary checks against isolated temp DB copy and raises drift_score on failure" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), yaweb.service.monitor.PerfMonitor.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("yaweb-canary-test-")?
         defer { let _ = tmp.close() catch { _ => () } }
 

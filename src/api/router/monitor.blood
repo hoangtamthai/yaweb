@@ -1,0 +1,371 @@
+namespace yaweb.api.router.monitor
+
+pub fn get_monitor_handler(
+    query: Map<str, str>,
+) -> http.Response needs { yaweb.service.monitor.PerfMonitor } {
+    let sort_by = query.lookup("sort") ?? "p95"
+    let threshold_ms = if query.lookup("thresholdMs") is .Some(ts) {
+        std.num.parse_u64(ts) catch { _ => 0u64 }
+    } else {
+        0u64
+    }
+    let body = yaweb.service.monitor.PerfMonitor.snapshot_json(sort_by, threshold_ms)
+    http.Response.text(200u16, body)
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn reset_monitor_handler() -> http.Response needs { yaweb.service.monitor.PerfMonitor } {
+    yaweb.service.monitor.PerfMonitor.reset()
+    let o = std.json.object()
+    o.push("reset", std.json.Value.Bool { value: true })
+    yaweb.api.controller.actions_api.json_response(200u16, o.finish())
+}
+
+pub fn config_monitor_handler(
+    body_bytes: [u8],
+) -> http.Response needs { yaweb.service.monitor.PerfMonitor } {
+    let body = std.json.Value.parse_bytes(body_bytes) catch {
+        _ => return yaweb.api.controller.actions_api.error_json_response(
+            yaweb.utils.error.input_validation_error("Invalid JSON body"),
+        )
+    }
+    let threshold_ms = if body.get_view("slowThresholdMs") is .Some(v) {
+        v.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
+    if threshold_ms == 0u64 {
+        return yaweb.api.controller.actions_api.error_json_response(
+            yaweb.utils.error.input_validation_error("slowThresholdMs (positive integer) is required"),
+        )
+    }
+    let applied = yaweb.service.monitor.PerfMonitor.set_slow_threshold_ms(threshold_ms)
+    let o = std.json.object()
+    o.push("slowThresholdMs", std.json.Value.from_u64(applied))
+    yaweb.api.controller.actions_api.json_response(200u16, o.finish())
+}
+
+pub fn render_monitor_page(
+    env: yaweb.utils.env.EnvConfig,
+    query: Map<str, str>,
+) -> http.Response {
+    let user_key = query.lookup("key") ?? ""
+    if user_key != env.debug_key {
+        return http.Response.text(403u16, "Unauthorized")
+    }
+    let safe_key = user_key
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
+    let html = r##"<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#393939">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>yaweb live monitor</title>
+<style>
+:root { --bg:#393939; --bg2:#2a2a2a; --bg3:#222; --fg:#fff1e3; --fg2:#fff1e385; --border:#fff1e330; --accent:#e67c99; --ok:#4ade80; --warn:#facc15; --slow:#fb923c; --crit:#f87171; --blue:#38bdf8; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--fg); font-family:"Genty Sans",-apple-system,"Roboto",sans-serif; padding:1.5rem; display:flex; justify-content:center; }
+.wrap { width:100%; max-width:74rem; }
+.top-nav { display:flex; justify-content:space-between; align-items:center; gap:.75rem; flex-wrap:wrap; margin-bottom:1.25rem; }
+.brand { display:flex; align-items:center; gap:.85rem; }
+.brand h1 { font-size:1.75rem; font-weight:700; }
+.live-pill { display:inline-flex; align-items:center; gap:.45rem; padding:.25rem .65rem; border-radius:999px; font-size:.75rem; font-weight:600; background:#22c55e25; border:1px solid #4ade8060; color:var(--ok); }
+.live-pill.paused { background:#eab30825; border-color:#facc1560; color:var(--warn); }
+.dot { width:8px; height:8px; border-radius:50%; background:var(--ok); animation:pulse 1.8s infinite; }
+.live-pill.paused .dot { background:var(--warn); animation:none; }
+@keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.4;transform:scale(1.35)} }
+.nav-links { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; }
+.btn { display:inline-flex; align-items:center; gap:.35rem; text-decoration:none; color:var(--fg); background:var(--bg2); border:1px solid var(--border); padding:.4rem .8rem; border-radius:8px; font-size:.8rem; font-weight:600; cursor:pointer; }
+.btn:hover { border-color:var(--accent); }
+.btn-accent { background:#e67c9940; border-color:var(--accent); }
+.btn-danger { background:#ef444425; border-color:#f8717160; color:#fca5a5; }
+.controls { display:flex; justify-content:space-between; align-items:center; gap:.75rem; flex-wrap:wrap; background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:.75rem 1rem; margin-bottom:1.25rem; }
+.ctrl-group { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; font-size:.8rem; }
+select, input[type="number"] { background:var(--bg3); color:var(--fg); border:1px solid var(--border); border-radius:7px; padding:.35rem .55rem; font-size:.8rem; }
+input[type="number"] { width:5.5rem; }
+.spotlight { background:var(--bg2); border:1.5px solid var(--border); border-left:5px solid var(--ok); border-radius:10px; padding:1rem 1.15rem; margin-bottom:1.25rem; display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap; }
+.spotlight.degraded { border-left-color:var(--slow); }
+.spotlight.bottlenecked { border-left-color:var(--crit); background:#3a2426; }
+.spot-title { font-size:1.05rem; font-weight:700; margin-bottom:.25rem; }
+.spot-sub { font-size:.82rem; color:var(--fg2); line-height:1.45; }
+.spot-hint { margin-top:.45rem; font-size:.8rem; color:#ffd8e4; background:var(--bg3); border:1px dashed var(--border); border-radius:7px; padding:.45rem .65rem; }
+.cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(8.5rem, 1fr)); gap:.75rem; margin-bottom:1.4rem; }
+.card { background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:.8rem; text-align:center; }
+.card-label { font-size:.68rem; color:var(--fg2); text-transform:uppercase; letter-spacing:.05em; }
+.card-val { font-size:1.35rem; font-weight:700; margin-top:.2rem; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+section { margin-bottom:1.75rem; }
+.sec-head { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:.65rem; gap:.5rem; flex-wrap:wrap; }
+h2 { font-size:1.05rem; font-weight:600; }
+.sub { font-size:.78rem; color:var(--fg2); }
+.table-wrap { overflow-x:auto; background:var(--bg2); border:1px solid var(--border); border-radius:10px; }
+table { width:100%; border-collapse:collapse; font-size:.82rem; }
+th,td { text-align:left; padding:.6rem .75rem; border-bottom:1px solid var(--border); vertical-align:middle; }
+thead tr { background:var(--bg3); font-size:.72rem; text-transform:uppercase; letter-spacing:.04em; color:var(--fg2); }
+tbody tr:last-child td { border-bottom:none; }
+tbody tr:hover td { background:#e67c9912; }
+.mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.76rem; }
+.accent { color:var(--accent); font-weight:600; }
+.pill { display:inline-block; padding:.14rem .48rem; border-radius:999px; font-size:.68rem; font-weight:700; text-transform:uppercase; }
+.p-ok { background:#22c55e25; color:var(--ok); border:1px solid #4ade8060; }
+.p-warn { background:#eab30825; color:var(--warn); border:1px solid #facc1560; }
+.p-slow { background:#f9731628; color:var(--slow); border:1px solid #fb923c70; }
+.p-critical { background:#ef444430; color:var(--crit); border:1px solid #f8717180; }
+.p-cat { background:#38bdf818; color:var(--blue); border:1px solid #38bdf845; font-weight:600; text-transform:none; }
+.bar-bg { width:5.5rem; height:7px; background:var(--bg3); border-radius:999px; overflow:hidden; display:inline-block; vertical-align:middle; margin-right:.4rem; }
+.bar-fill { height:100%; display:block; border-radius:999px; }
+.hint-row { font-size:.73rem; color:var(--fg2); margin-top:.2rem; }
+.inflight-hot { color:var(--warn); font-weight:700; }
+</style></head><body><div class="wrap">
+<div class="top-nav">
+  <div class="brand">
+    <h1>yaweb live monitor</h1>
+    <span id="livePill" class="live-pill"><span class="dot"></span><span id="liveText">LIVE · 2s</span></span>
+  </div>
+  <div class="nav-links">
+    <a class="btn" href="/">Home</a>
+    <a class="btn" href="/dashboard?key=##KEY##">Dashboard</a>
+    <a class="btn" href="/api/monitor" target="_blank">JSON API</a>
+  </div>
+</div>
+
+<div class="controls">
+  <div class="ctrl-group">
+    <label for="sortSel">Sort:</label>
+    <select id="sortSel">
+      <option value="p95" selected>P95 Latency (Slowest)</option>
+      <option value="max">Max Latency</option>
+      <option value="avg">Avg Latency</option>
+      <option value="total">Total Time Share</option>
+      <option value="slow">Slow Call Count</option>
+      <option value="calls">Call Count</option>
+      <option value="errors">Errors</option>
+    </select>
+    <label for="threshInput">Slow threshold (ms):</label>
+    <input id="threshInput" type="number" min="1" max="60000" value="100" />
+    <button id="applyThreshBtn" class="btn btn-accent" type="button">Apply</button>
+  </div>
+  <div class="ctrl-group">
+    <button id="togglePollBtn" class="btn" type="button">Pause</button>
+    <button id="refreshBtn" class="btn" type="button">Refresh</button>
+    <button id="resetBtn" class="btn btn-danger" type="button">Reset Metrics</button>
+  </div>
+</div>
+
+<div id="spotlight" class="spotlight">
+  <div>
+    <div id="spotTitle" class="spot-title">Monitoring active — waiting for traffic...</div>
+    <div id="spotSub" class="spot-sub">Every HTTP route, DB mutex wait, SQLite query, Action Runner, HTTP/Browser executor, Prober, Compiler, MCP, and Canary module is instrumented live.</div>
+    <div id="spotHint" class="spot-hint" style="display:none;"></div>
+  </div>
+  <span id="healthPill" class="pill p-ok">HEALTHY</span>
+</div>
+
+<div class="cards">
+  <div class="card"><div class="card-label">Uptime</div><div id="kUptime" class="card-val">—</div></div>
+  <div class="card"><div class="card-label">HTTP Reqs</div><div id="kReqs" class="card-val">0</div></div>
+  <div class="card"><div class="card-label">Module Spans</div><div id="kSpans" class="card-val">0</div></div>
+  <div class="card"><div class="card-label">Modules</div><div id="kMods" class="card-val">0</div></div>
+  <div class="card"><div class="card-label">Slow / Crit</div><div id="kSlow" class="card-val">0</div></div>
+  <div class="card"><div class="card-label">In-Flight</div><div id="kFlight" class="card-val">0</div></div>
+  <div class="card"><div class="card-label">Errors</div><div id="kErrs" class="card-val">0</div></div>
+</div>
+
+<section>
+  <div class="sec-head">
+    <h2>Module Latency Breakdown (Slowest First)</h2>
+    <div id="capturedAt" class="sub">Polling /api/monitor...</div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Module &amp; Category</th>
+          <th>Source File (Update Target)</th>
+          <th>Status</th>
+          <th>Calls / Err / Live</th>
+          <th>P50</th>
+          <th>P95</th>
+          <th>Max</th>
+          <th>Avg</th>
+          <th>Time Share</th>
+          <th>Slow</th>
+        </tr>
+      </thead>
+      <tbody id="modulesBody">
+        <tr><td colspan="10" style="text-align:center;color:var(--fg2)">Loading metrics...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <h2>Recent Slow Module Events</h2>
+    <div class="sub">Calls exceeding the live slow threshold, newest first</div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Time</th><th>Module</th><th>Operation</th><th>Duration</th><th>Source File</th><th>Outcome</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="eventsBody">
+        <tr><td colspan="7" style="text-align:center;color:var(--fg2)">No slow events recorded</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+</div>
+<script>
+const sortSel = document.getElementById("sortSel");
+const threshInput = document.getElementById("threshInput");
+const applyThreshBtn = document.getElementById("applyThreshBtn");
+const togglePollBtn = document.getElementById("togglePollBtn");
+const refreshBtn = document.getElementById("refreshBtn");
+const resetBtn = document.getElementById("resetBtn");
+const livePill = document.getElementById("livePill");
+const liveText = document.getElementById("liveText");
+let polling = true;
+let threshSynced = false;
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function fmtUptime(ms) {
+  const s = Math.floor((ms || 0) / 1000);
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m " + (s % 60) + "s";
+  return Math.floor(m / 60) + "h " + (m % 60) + "m";
+}
+function barColor(st) {
+  if (st === "critical") return "#f87171";
+  if (st === "slow") return "#fb923c";
+  if (st === "warn") return "#facc15";
+  return "#4ade80";
+}
+
+async function loadMonitor() {
+  try {
+    const res = await fetch("/api/monitor?sort=" + encodeURIComponent(sortSel.value), { cache: "no-store" });
+    if (!res.ok) return;
+    const d = await res.json();
+    const s = d.summary || {};
+    if (!threshSynced && s.slowThresholdMs) {
+      threshInput.value = s.slowThresholdMs;
+      threshSynced = true;
+    }
+
+    document.getElementById("kUptime").textContent = fmtUptime(s.uptimeMs);
+    document.getElementById("kReqs").textContent = String(s.totalRequests ?? 0);
+    document.getElementById("kSpans").textContent = String(s.totalSpans ?? 0);
+    document.getElementById("kMods").textContent = String(s.trackedModules ?? 0);
+    document.getElementById("kSlow").textContent = (s.slowModules ?? 0) + " / " + (s.criticalModules ?? 0);
+    document.getElementById("kFlight").textContent = String(s.inFlight ?? 0);
+    document.getElementById("kErrs").textContent = String(s.totalErrors ?? 0);
+    document.getElementById("capturedAt").textContent = "Updated: " + (s.capturedAt || "now") + " · threshold " + (s.slowThresholdMs ?? 100) + "ms";
+
+    const spot = document.getElementById("spotlight");
+    const hp = document.getElementById("healthPill");
+    const h = s.health || "healthy";
+    spot.className = "spotlight" + (h === "bottlenecked" ? " bottlenecked" : h === "degraded" ? " degraded" : "");
+    hp.className = "pill " + (h === "bottlenecked" ? "p-critical" : h === "degraded" ? "p-slow" : "p-ok");
+    hp.textContent = h.toUpperCase();
+
+    const topBn = (d.bottlenecks && d.bottlenecks[0]) || (d.modules && d.modules[0]);
+    const hintEl = document.getElementById("spotHint");
+    if (topBn) {
+      const label = (d.bottlenecks && d.bottlenecks.length) ? "Slowest Bottleneck: " : "Current Top Module: ";
+      document.getElementById("spotTitle").textContent = label + topBn.module + " (" + topBn.p95Ms + "ms p95 · " + topBn.maxMs + "ms max)";
+      document.getElementById("spotSub").innerHTML = "File to update: <span class=\"mono accent\">" + esc(topBn.sourceFile) + "</span> · Calls: " + topBn.calls + " · Time Share: " + topBn.sharePct + "% · Slow calls: " + topBn.slowCalls;
+      hintEl.textContent = "Optimization hint: " + topBn.suggestion;
+      hintEl.style.display = "block";
+    } else {
+      document.getElementById("spotTitle").textContent = "Monitoring active — no slow modules detected";
+      document.getElementById("spotSub").textContent = "Send traffic to /api/*, /mcp, /mcp/auth, or /dashboard to observe live module timings.";
+      hintEl.style.display = "none";
+    }
+
+    const mods = d.modules || [];
+    const maxP95 = Math.max(1, ...mods.map(m => Number(m.p95Ms || 0)));
+    const mb = document.getElementById("modulesBody");
+    if (!mods.length) {
+      mb.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--fg2)">No module spans recorded yet</td></tr>';
+    } else {
+      mb.innerHTML = mods.map(m => {
+        const w = Math.min(100, Math.round((Number(m.p95Ms || 0) / maxP95) * 100));
+        const sw = Math.min(100, Math.round(Number(m.sharePct || 0)));
+        const col = barColor(m.status);
+        const flCls = m.inFlight > 0 ? "inflight-hot" : "";
+        return `<tr>
+          <td>
+            <div class="mono accent">${esc(m.module)}</div>
+            <div style="margin-top:3px"><span class="pill p-cat">${esc(m.category)}</span> <span class="mono" style="color:var(--fg2)">${esc(m.lastOp)}</span></div>
+            ${m.status !== "ok" ? `<div class="hint-row">→ ${esc(m.suggestion)}</div>` : ""}
+          </td>
+          <td class="mono">${esc(m.sourceFile)}</td>
+          <td><span class="pill p-${esc(m.status)}">${esc(m.status)}</span></td>
+          <td class="mono">${m.calls} / <span style="color:${m.errors > 0 ? 'var(--crit)' : 'var(--fg2)'}">${m.errors}</span> / <span class="${flCls}">${m.inFlight}</span></td>
+          <td class="mono">${m.p50Ms}ms</td>
+          <td class="mono"><span class="bar-bg"><span class="bar-fill" style="width:${w}%;background:${col}"></span></span>${m.p95Ms}ms</td>
+          <td class="mono">${m.maxMs}ms</td>
+          <td class="mono">${m.avgMs}ms</td>
+          <td class="mono"><span class="bar-bg" style="width:3.5rem"><span class="bar-fill" style="width:${sw}%;background:var(--accent)"></span></span>${m.sharePct}%</td>
+          <td class="mono" style="color:${m.slowCalls > 0 ? 'var(--slow)' : 'var(--fg2)'}">${m.slowCalls}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    const evs = d.slowEvents || [];
+    const eb = document.getElementById("eventsBody");
+    if (!evs.length) {
+      eb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--fg2)">No slow module events yet</td></tr>';
+    } else {
+      eb.innerHTML = evs.map(e => `<tr>
+        <td class="mono" style="color:var(--fg2)">${esc((e.timestamp || "").slice(11, 23))}</td>
+        <td class="mono accent">${esc(e.module)}</td>
+        <td class="mono">${esc(e.op)}</td>
+        <td class="mono" style="color:var(--slow);font-weight:700">${e.durationMs}ms</td>
+        <td class="mono">${esc(e.sourceFile)}</td>
+        <td><span class="pill ${e.ok ? 'p-ok' : 'p-critical'}">${e.ok ? 'OK' : 'ERR'}</span></td>
+        <td class="mono" style="color:var(--fg2)">${esc(e.detail || '—')}</td>
+      </tr>`).join("");
+    }
+  } catch (err) {
+    document.getElementById("capturedAt").textContent = "Monitor unreachable: " + err;
+  }
+}
+
+sortSel.addEventListener("change", loadMonitor);
+refreshBtn.addEventListener("click", loadMonitor);
+applyThreshBtn.addEventListener("click", async () => {
+  const val = Number(threshInput.value);
+  if (!val || val < 1) return;
+  await fetch("/api/monitor/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slowThresholdMs: val }) });
+  loadMonitor();
+});
+resetBtn.addEventListener("click", async () => {
+  await fetch("/api/monitor/reset", { method: "POST" });
+  loadMonitor();
+});
+togglePollBtn.addEventListener("click", () => {
+  polling = !polling;
+  togglePollBtn.textContent = polling ? "Pause" : "Resume";
+  livePill.className = polling ? "live-pill" : "live-pill paused";
+  liveText.textContent = polling ? "LIVE · 2s" : "PAUSED";
+  if (polling) loadMonitor();
+});
+
+loadMonitor();
+setInterval(() => { if (polling) loadMonitor(); }, 2000);
+</script></body></html>"##
+        .replace("##KEY##", safe_key)
+
+    http.Response.text(200u16, html).with_content_type("text/html; charset=utf-8")
+}

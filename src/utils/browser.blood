@@ -50,7 +50,12 @@ pub fn eval_page(
     actions_json: str = "",
     timeout_ms: u64 = 15000u64,
     browser_override: str = "",
-) -> BrowserEvalOutput needs { std.sys.Fs, std.sys.Process } fails { yaweb.utils.error.YawebError } {
+) -> BrowserEvalOutput needs { std.sys.Fs, std.sys.Process, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("utils.browser.eval_page", "eval_page", "src/utils/browser.blood", "browser")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("utils.browser.eval_page", "eval_page", "src/utils/browser.blood", "browser", mon_start, mon_ok, url)
+    }
     let bin = pick_bin_no_env(browser_override)
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "eval")
@@ -83,6 +88,7 @@ pub fn eval_page(
     let title = if parsed.get_view("title") is .Some(t) { t.as_str() ?? "" } else { "" }
     let data = parsed.get("data") catch { _ => std.json.Value.Null }
 
+    mon_ok = true
     BrowserEvalOutput {
         url: final_url,
         status: status,
@@ -90,37 +96,4 @@ pub fn eval_page(
         data: data,
         raw_json: stdout,
     }
-}
-
-pub fn run_page_script(
-    script_body: str,
-    timeout_ms: u64 = 15000u64,
-    browser_override: str = "",
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { yaweb.utils.error.YawebError } {
-    let uid = yaweb.utils.crypto.random_uuid()
-    let script_path = "/tmp/yaweb-bb-$uid.js"
-    std.sys.write_text(script_path, script_body) catch {
-        _ => fail yaweb.utils.error.execution_error("Failed to write blood-browser script")
-    }
-
-    let bin = pick_bin_no_env(browser_override)
-    let cmd = std.sys.command(bin)
-    std.sys.arg(mut cmd, "run")
-    std.sys.arg(mut cmd, script_path)
-    std.sys.timeout(mut cmd, (timeout_ms + 5000u64) * 1_000_000u64)
-
-    let out = std.sys.Process.run_status(cmd) catch {
-        _ => {
-            let _ = std.sys.Fs.remove(script_path) catch { _ => () }
-            fail yaweb.utils.error.execution_error("Failed to execute blood-browser run")
-        }
-    }
-    let _ = std.sys.Fs.remove(script_path) catch { _ => () }
-    if out.timed_out {
-        fail yaweb.utils.error.execution_error("blood-browser run timed out")
-    }
-    if out.stdout.trim().is_empty() && !out.stderr.trim().is_empty() {
-        fail yaweb.utils.error.execution_error("blood-browser run error: ${out.stderr.trim()}")
-    }
-    out.stdout.trim()
 }

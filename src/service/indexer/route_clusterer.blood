@@ -13,15 +13,6 @@ pub struct RouteCluster {
     pub hit_count: u64,
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
-    }
-    b.to_str() catch { _ => s.clone() }
-}
-
 pub fn extract_url_parts(raw_url: str) -> (str, str, str, str) {
     // Returns (origin, host_without_port, pathname, query_string)
     let rest = if raw_url.starts_with("https://") {
@@ -40,7 +31,7 @@ pub fn extract_url_parts(raw_url: str) -> (str, str, str, str) {
     let origin = "$scheme$authority"
 
     let colon = authority.find(":") catch { _ => authority.len() }
-    let hostname = ascii_lower(authority[0u64..colon].clone())
+    let hostname = yaweb.utils.text.ascii_lower(authority[0u64..colon].clone())
 
     let path_and_q = if auth_end < rest.len() { rest[auth_end..rest.len()].clone() } else { "/" }
     let pq_q = path_and_q.find("?") catch { _ => path_and_q.len() }
@@ -57,7 +48,7 @@ pub fn extract_url_parts(raw_url: str) -> (str, str, str, str) {
 
 pub fn is_static_asset_url(raw_url: str) -> bool {
     let (_, _, pathname, _) = extract_url_parts(raw_url)
-    let low = ascii_lower(pathname)
+    let low = yaweb.utils.text.ascii_lower(pathname)
     low.ends_with(".js")
         || low.ends_with(".mjs")
         || low.ends_with(".cjs")
@@ -221,7 +212,7 @@ pub fn parameterize_path(pathname: str) -> ParameterizedPath {
 }
 
 pub fn cluster_urls_to_route_templates(urls: Vec<str>, target_domain: str = "") -> Vec<RouteCluster> {
-    let norm_target = ascii_lower(target_domain.trim())
+    let norm_target = yaweb.utils.text.ascii_lower(target_domain.trim())
     let by_pattern: Map<str, u64> = Map.new()
     let clusters: Vec<RouteCluster> = Vec.new()
 

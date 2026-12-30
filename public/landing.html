@@ -7,6 +7,10 @@
   <meta name="description"
     content="Yet Another Web (OpenAgentWeb). Open-source action index for the web compiling websites into versioned, typed, verifiable actions over MCP and REST." />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 
@@ -28,20 +32,146 @@
       <h2>Yet Another Web</h2>
       <h3 id="versionTag" style="cursor: pointer; text-decoration: underline dotted;">v{{VERSION}}</h3>
       <p>An open-source <b>action index for the web</b> (OpenAgentWeb) backed by local-first SQLite WAL mode. Compiles
-        websites into versioned, typed, verifiable actions exposed over <b>MCP</b> and <b>REST</b>.</p>
+        websites into fastest-path <b>cURL / HTTP</b> or <b>Blood Browser</b> actions with cookie &amp; authorization
+        checking over <b>MCP</b>, <b>Auth MCP</b>, and <b>REST</b>.</p>
     </header>
+
+    <!-- Indexed Sites & Route Request-Level Explorer (Main Visualization) -->
+    <section class="configure explorer-section">
+      <div class="section-header-row">
+        <div>
+          <h3 class="configure-type" style="margin-top: 0; border-bottom: none; padding-bottom: 0;">Indexed Sites &amp; Route Request-Level Explorer</h3>
+          <p class="section-sub">Check each indexed site and the minimum request level needed to fetch every route — fastest direct HTTP/cURL first, escalating to Cookie, Authorization, or Blood Browser only when required.</p>
+        </div>
+        <button type="button" id="refreshExplorerBtn" class="mini-btn">Refresh</button>
+      </div>
+
+      <!-- 5-Tier Request Level Legend & Filter Cards -->
+      <div class="tier-grid" id="tierGrid">
+        <button type="button" class="tier-card tier-l1" data-level="http_public">
+          <div class="tier-top">
+            <span class="tier-badge">L1</span>
+            <span class="tier-count" id="count-http_public">0</span>
+          </div>
+          <div class="tier-title">Direct HTTP / cURL</div>
+          <div class="tier-desc">Fastest · public API/HTML</div>
+        </button>
+        <button type="button" class="tier-card tier-l2" data-level="http_cookie">
+          <div class="tier-top">
+            <span class="tier-badge">L2</span>
+            <span class="tier-count" id="count-http_cookie">0</span>
+          </div>
+          <div class="tier-title">HTTP + Cookie</div>
+          <div class="tier-desc">Fast HTTP · needs Cookie</div>
+        </button>
+        <button type="button" class="tier-card tier-l3" data-level="http_auth">
+          <div class="tier-top">
+            <span class="tier-badge">L3</span>
+            <span class="tier-count" id="count-http_auth">0</span>
+          </div>
+          <div class="tier-title">HTTP + Auth</div>
+          <div class="tier-desc">Fast HTTP · Bearer / API Key</div>
+        </button>
+        <button type="button" class="tier-card tier-l4" data-level="browser_public">
+          <div class="tier-top">
+            <span class="tier-badge">L4</span>
+            <span class="tier-count" id="count-browser_public">0</span>
+          </div>
+          <div class="tier-title">Blood Browser</div>
+          <div class="tier-desc">JS SPA / anti-bot render</div>
+        </button>
+        <button type="button" class="tier-card tier-l5" data-level="browser_auth">
+          <div class="tier-top">
+            <span class="tier-badge">L5</span>
+            <span class="tier-count" id="count-browser_auth">0</span>
+          </div>
+          <div class="tier-title">Browser + Auth</div>
+          <div class="tier-desc">Browser + session Cookie/Auth</div>
+        </button>
+      </div>
+
+      <!-- Global Fast-Path Stacked Distribution Bar -->
+      <div class="dist-box">
+        <div class="dist-meta">
+          <span id="fastPathHeadline">Calculating fast-path coverage...</span>
+          <span id="filterIndicator" class="filter-indicator"></span>
+        </div>
+        <div class="dist-bar" id="globalDistBar" aria-label="Request level distribution"></div>
+      </div>
+
+      <!-- Site Selector Cards -->
+      <div class="sites-strip" id="sitesStrip">
+        <p class="muted-note">Loading indexed sites...</p>
+      </div>
+
+      <!-- Selected Site Controls & Search -->
+      <div class="site-toolbar" id="siteToolbar" style="display: none;">
+        <div class="site-toolbar-left">
+          <div>
+            <div class="selected-site-title" id="selectedSiteTitle">All Indexed Sites</div>
+            <div class="selected-site-sub" id="selectedSiteSub"></div>
+          </div>
+        </div>
+        <div class="site-toolbar-right">
+          <input type="search" id="routeSearchInput" class="search-input" placeholder="Filter routes or actions..." />
+          <button type="button" id="probeSiteBtn" class="mini-btn mini-btn-accent" style="display: none;">Probe Fast-Path</button>
+          <button type="button" id="toggleAuthDrawerBtn" class="mini-btn" style="display: none;">Site Auth Vault</button>
+        </div>
+      </div>
+
+      <!-- Live Feedback Toast / Banner -->
+      <div id="explorerNotice" class="explorer-notice" style="display: none;"></div>
+
+      <!-- Collapsible Site Auth Vault & Auth MCP Helper Drawer -->
+      <div id="siteAuthDrawer" class="auth-drawer" style="display: none;">
+        <div class="auth-drawer-head">
+          <div>
+            <strong id="authDrawerTitle">Site Credential Vault &amp; Auth MCP</strong>
+            <div class="section-sub" style="margin-top: 0.15rem;">Credentials are encrypted at rest with AES-256-GCM in SQLite (<code>site_credentials</code>) and injected automatically for direct HTTP/cURL fast-path execution.</div>
+          </div>
+          <button type="button" id="closeAuthDrawerBtn" class="mini-btn">Close</button>
+        </div>
+
+        <div id="authDrawerStatus" class="auth-vault-chips"></div>
+
+        <form id="authVaultForm" class="auth-form">
+          <select id="authCredType" class="form-input">
+            <option value="cookie">Cookie (Cookie header)</option>
+            <option value="authorization">Authorization (Bearer token)</option>
+            <option value="api_key">API Key (X-API-Key)</option>
+          </select>
+          <input type="password" id="authCredValue" class="form-input" placeholder="e.g. yaweb_session=abc123 or Bearer token" required />
+          <button type="submit" class="mini-btn mini-btn-accent">Store Encrypted</button>
+          <button type="button" id="revokeCredBtn" class="mini-btn mini-btn-danger">Revoke All</button>
+        </form>
+
+        <div class="auth-mcp-callout">
+          <div class="auth-mcp-label">Or acquire via dedicated Auth MCP (<code>POST /mcp/auth</code> · <code>./bin/yaweb-auth-mcp</code>):</div>
+          <code id="authMcpExample" class="inline-code-block"></code>
+        </div>
+      </div>
+
+      <!-- Route Request-Level Matrix -->
+      <div id="routeMatrix" class="route-matrix">
+        <p class="muted-note">Loading routes...</p>
+      </div>
+    </section>
 
     <!-- Transport & Client Config -->
     <section class="configure">
-      <h3 class="configure-type">Agent Connection Mode</h3>
-      <div class="radio-group">
+      <h3 class="configure-type">Agent &amp; Auth MCP Connection Mode</h3>
+      <div class="radio-group radio-group-4">
         <label class="radio-card">
           <input type="radio" name="transport" value="http" checked />
-          <span class="card-content">Streamable HTTP<br />MCP (/mcp)</span>
+          <span class="card-content">Action MCP<br />HTTP (/mcp)</span>
+        </label>
+        <label class="radio-card">
+          <input type="radio" name="transport" value="auth_mcp" />
+          <span class="card-content">Auth / Cookie MCP<br />HTTP (/mcp/auth)</span>
         </label>
         <label class="radio-card">
           <input type="radio" name="transport" value="stdio" />
-          <span class="card-content">Stdio MCP<br />CLI Config</span>
+          <span class="card-content">Stdio MCP<br />Both Servers</span>
         </label>
         <label class="radio-card">
           <input type="radio" name="transport" value="rest" />
@@ -64,14 +194,6 @@
       </div>
     </section>
 
-    <!-- Live Published Actions -->
-    <section class="configure">
-      <h3 class="configure-type">Published Actions Index</h3>
-      <div id="actionList" class="action-list">
-        <p style="color: var(--secondary-foreground); text-align: left;">Loading indexed actions...</p>
-      </div>
-    </section>
-
     <!-- Quick Links -->
     <div id="install">
       <div class="grid-btn">
@@ -81,8 +203,14 @@
             <use href="/icons.svg#external"></use>
           </svg>
         </a>
-        <a href="/api/manifests" class="btn btn-secondary">
-          Inspect JSON Index
+        <a href="/monitor?key=debug-key" class="btn btn-primary">
+          Live Monitor
+          <svg class="icon">
+            <use href="/icons.svg#external"></use>
+          </svg>
+        </a>
+        <a href="/api/sites/overview" class="btn btn-secondary">
+          Inspect Overview JSON
           <svg class="icon">
             <use href="/icons.svg#external"></use>
           </svg>
@@ -94,12 +222,15 @@
     <footer style="margin-top: 1.25rem;">
       <div class="link-group">
         <a href="/health">Health</a>
+        <a href="/api/monitor">Monitor</a>
         <a href="/api/sites">Sites</a>
+        <a href="/api/sites/overview">Overview</a>
+        <a href="/api/manifests">Manifests</a>
         <a href="/api/receipts">Receipts</a>
         <a href="/api/drift">Drift</a>
         <span><span class="online-dot"></span><span id="statusText">Checking SQLite...</span></span>
       </div>
-      <p style="margin-top: 0.75rem; color: var(--secondary-foreground);">yaweb · OpenAgentWeb (SQLite WAL)</p>
+      <p style="margin-top: 0.75rem; color: var(--secondary-foreground);">yaweb · OpenAgentWeb (SQLite WAL · Action MCP + Auth MCP)</p>
     </footer>
 
     <!-- Changelog Modal -->

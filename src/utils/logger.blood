@@ -74,14 +74,6 @@ priv fn emit(l: Logger, level: LogLevel, prefix: str, msg: str) needs { std.sys.
     }
 }
 
-pub fn trace(l: Logger, msg: str) needs { std.sys.Stdio } {
-    emit(l, .Trace, "[T]", msg)
-}
-
-pub fn debug(l: Logger, msg: str) needs { std.sys.Stdio } {
-    emit(l, .Debug, "[D]", msg)
-}
-
 pub fn log(l: Logger, msg: str) needs { std.sys.Stdio } {
     emit(l, .Info, "", msg)
 }

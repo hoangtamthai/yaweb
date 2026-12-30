@@ -19,7 +19,8 @@ RUN mkdir -p bin \
     && blood check --all-errors \
     && blood build --release yaweb.server.main -o bin/yaweb-server \
     && blood build --release yaweb.cli.main -o bin/yaweb-cli \
-    && blood build --release yaweb.mcp.main -o bin/yaweb-mcp
+    && blood build --release yaweb.mcp.main -o bin/yaweb-mcp \
+    && blood build --release yaweb.auth_mcp.main -o bin/yaweb-auth-mcp
 
 FROM ubuntu:24.04 AS production
 WORKDIR /app
@@ -38,7 +39,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=2 \
 EXPOSE 55915
 ENV PORT=55915
 ENV DATABASE_PATH=/app/data/openagentweb.db
-ENV YAWEB_BROWSER_BIN=/usr/local/bin/blood-browser
+ENV BLOOD_BROWSER_BIN=/usr/local/bin/blood-browser
 
 LABEL description="Yet Another Web (OpenAgentWeb) — Native Blood SQLite action index for the web"
 

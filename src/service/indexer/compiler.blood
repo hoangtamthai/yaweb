@@ -6,15 +6,6 @@ pub struct CompileTraceResult {
     pub manifests: Vec<yaweb.lib.manifest_schema.ActionManifest>,
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
-    }
-    b.to_str() catch { _ => s.clone() }
-}
-
 priv fn sanitize_action_name(raw: str) -> str {
     let b = std.bytes.Bytes.new()
     let prev_us = true
@@ -85,7 +76,7 @@ priv fn infer_side_effect(method: str, hint: str) -> yaweb.lib.manifest_schema.S
     if method == "GET" || method == "HEAD" {
         return .Read
     }
-    let low = ascii_lower(hint)
+    let low = yaweb.utils.text.ascii_lower(hint)
     if method == "DELETE"
         || low.contains("charge")
         || low.contains("payment")
@@ -150,37 +141,38 @@ pub fn infer_property_schema(v: std.json.Value) -> std.json.Value {
     o.finish()
 }
 
-priv fn load_trace_artifacts(trace_path: str) -> (Option<std.json.Value>, Option<std.json.Value>, Option<std.json.Value>) needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
-    let ok = std.sys.Fs.exists(trace_path) catch { _ => false }
-    if !ok {
-        fail yaweb.utils.error.indexer_error("Trace file not found: $trace_path")
-    }
-    let low = ascii_lower(trace_path)
-    if low.ends_with(".har") || low.ends_with(".json") {
-        let raw = std.sys.Fs.read_text(trace_path) catch {
-            _ => fail yaweb.utils.error.indexer_error("Failed to read HAR file: $trace_path")
-        }
-        let parsed = std.json.Value.parse(raw) catch {
-            _ => fail yaweb.utils.error.indexer_error("Invalid HAR JSON: $trace_path")
-        }
-        return (.Some(parsed), .None, .None)
-    }
+pub struct TraceArtifacts {
+    pub har: Option<std.json.Value>,
+    pub accessibility: Option<std.json.Value>,
+    pub interactions: Option<std.json.Value>,
+    pub metadata: Option<std.json.Value>,
+}
 
-    let raw_bytes = std.sys.Fs.read(trace_path) catch {
-        _ => fail yaweb.utils.error.indexer_error("Failed to read zip archive: $trace_path")
+priv fn host_matches_site(host: str, site: str) -> bool {
+    if host.is_empty() || site.is_empty() { return false }
+    if host == site { return true }
+    if host.ends_with(".$site") || site.ends_with(".$host") { return true }
+    if site.starts_with("www.") && site.len() > 4u64 {
+        let bare = site[4u64..site.len()].clone()
+        if host == bare || host.ends_with(".$bare") { return true }
     }
-    let archive = zip.Archive.from_bytes(raw_bytes.view_of()) catch {
-        _ => fail yaweb.utils.error.indexer_error("Invalid zip archive: $trace_path")
+    false
+}
+
+priv fn load_trace_artifacts_from_zip_bytes(raw_bytes: [u8], label: str) -> TraceArtifacts fails { yaweb.utils.error.YawebError } {
+    let archive = zip.Archive.from_bytes(raw_bytes) catch {
+        _ => fail yaweb.utils.error.indexer_error("Invalid zip archive: $label")
     }
     let opts = zip.Options.default()
     let entries = archive.entries()
 
     let har: Option<std.json.Value> = .None
     let acc: Option<std.json.Value> = .None
+    let interactions: Option<std.json.Value> = .None
     let meta: Option<std.json.Value> = .None
 
     for i in 0..entries.len() {
-        let name = ascii_lower(entries[i].path)
+        let name = yaweb.utils.text.ascii_lower(entries[i].path)
         if name.ends_with(".har") && har is .None {
             let b = archive.bytes_at(i, opts) catch { _ => Vec.new() }
             let parsed = std.json.Value.parse_bytes(b.view_of()) catch { _ => std.json.Value.Null }
@@ -189,6 +181,10 @@ priv fn load_trace_artifacts(trace_path: str) -> (Option<std.json.Value>, Option
             let b = archive.bytes_at(i, opts) catch { _ => Vec.new() }
             let parsed = std.json.Value.parse_bytes(b.view_of()) catch { _ => std.json.Value.Null }
             if parsed.is_object() { acc = .Some(parsed) }
+        } else if name.ends_with("interactions.json") && interactions is .None {
+            let b = archive.bytes_at(i, opts) catch { _ => Vec.new() }
+            let parsed = std.json.Value.parse_bytes(b.view_of()) catch { _ => std.json.Value.Null }
+            if parsed.is_object() { interactions = .Some(parsed) }
         } else if name.ends_with("metadata.json") && meta is .None {
             let b = archive.bytes_at(i, opts) catch { _ => Vec.new() }
             let parsed = std.json.Value.parse_bytes(b.view_of()) catch { _ => std.json.Value.Null }
@@ -196,7 +192,125 @@ priv fn load_trace_artifacts(trace_path: str) -> (Option<std.json.Value>, Option
         }
     }
 
-    (har, acc, meta)
+    TraceArtifacts {
+        har: har,
+        accessibility: acc,
+        interactions: interactions,
+        metadata: meta,
+    }
+}
+
+priv fn load_trace_artifacts(trace_path: str) -> TraceArtifacts needs { std.sys.Fs } fails { yaweb.utils.error.YawebError } {
+    let ok = std.sys.Fs.exists(trace_path) catch { _ => false }
+    if !ok {
+        fail yaweb.utils.error.indexer_error("Trace file not found: $trace_path")
+    }
+    let low = yaweb.utils.text.ascii_lower(trace_path)
+    if low.ends_with(".har") || low.ends_with(".json") {
+        let raw = std.sys.Fs.read_text(trace_path) catch {
+            _ => fail yaweb.utils.error.indexer_error("Failed to read HAR file: $trace_path")
+        }
+        let parsed = std.json.Value.parse(raw) catch {
+            _ => fail yaweb.utils.error.indexer_error("Invalid HAR JSON: $trace_path")
+        }
+        return TraceArtifacts { har: .Some(parsed), accessibility: .None, interactions: .None, metadata: .None }
+    }
+
+    let raw_bytes = std.sys.Fs.read(trace_path) catch {
+        _ => fail yaweb.utils.error.indexer_error("Failed to read zip archive: $trace_path")
+    }
+    load_trace_artifacts_from_zip_bytes(raw_bytes.view_of(), trace_path)?
+}
+
+priv fn sanitize_browser_plan_from_interactions(interactions: std.json.Value, fallback_url: str) -> Option<std.json.Value> {
+    let bp = interactions.get("browserPlan") catch { _ => return .None }
+    if !bp.is_object() { return .None }
+    let raw_steps = bp.get("steps") catch { _ => return .None }
+    if !raw_steps.is_array() || raw_steps.len() == 0u64 { return .None }
+
+    let clean_steps: Vec<std.json.Value> = Vec.new()
+    for i in 0..raw_steps.len() {
+        let st = raw_steps.at(i) catch { _ => std.json.Value.Null }
+        let action = if st.get_view("action") is .Some(a) { a.as_str() ?? "" } else { "" }
+        let out = std.json.object()
+        match action {
+            "goto" => {
+                let u = if st.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+                if u.is_empty() { continue }
+                out.push("action", std.json.Value.Str { value: "goto" })
+                out.push("url", std.json.Value.Str { value: u })
+                clean_steps.push(out.finish())
+            },
+            "fill" => {
+                let loc = st.get("locator") catch { _ => continue }
+                if !loc.is_object() { continue }
+                let val = if st.get_view("value") is .Some(v) { v.as_str() ?? "" } else { "" }
+                out.push("action", std.json.Value.Str { value: "fill" })
+                out.push("locator", loc)
+                out.push("value", std.json.Value.Str { value: val })
+                clean_steps.push(out.finish())
+            },
+            "select" => {
+                let loc = st.get("locator") catch { _ => continue }
+                if !loc.is_object() { continue }
+                let val = if st.get_view("value") is .Some(v) { v.as_str() ?? "" } else { "" }
+                out.push("action", std.json.Value.Str { value: "select" })
+                out.push("locator", loc)
+                out.push("value", std.json.Value.Str { value: val })
+                clean_steps.push(out.finish())
+            },
+            "click" => {
+                let loc = st.get("locator") catch { _ => continue }
+                if !loc.is_object() { continue }
+                out.push("action", std.json.Value.Str { value: "click" })
+                out.push("locator", loc)
+                clean_steps.push(out.finish())
+            },
+            "press" => {
+                let loc = st.get("locator") catch { _ => continue }
+                if !loc.is_object() { continue }
+                let k = if st.get_view("key") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                if k.is_empty() { continue }
+                out.push("action", std.json.Value.Str { value: "press" })
+                out.push("locator", loc)
+                out.push("key", std.json.Value.Str { value: k })
+                clean_steps.push(out.finish())
+            },
+            "wait_for" => {
+                out.push("action", std.json.Value.Str { value: "wait_for" })
+                if st.get_view("locator") is .Some(_) {
+                    let loc = st.get("locator") catch { _ => std.json.Value.Null }
+                    if loc.is_object() { out.push("locator", loc) }
+                } else if st.get_view("selector") is .Some(sv) && sv.as_str() is .Some(sel) {
+                    out.push("selector", std.json.Value.Str { value: sel })
+                }
+                clean_steps.push(out.finish())
+            },
+            _ => (),
+        }
+    }
+
+    if clean_steps.is_empty() { return .None }
+    let plan_url = if bp.get_view("url") is .Some(uv) && uv.as_str() is .Some(u) && !u.is_empty() {
+        u
+    } else if interactions.get_view("startUrl") is .Some(uv) && uv.as_str() is .Some(u) && !u.is_empty() {
+        u
+    } else {
+        fallback_url.clone()
+    }
+    if plan_url.is_empty() { return .None }
+
+    let plan = std.json.object()
+    plan.push("kind", std.json.Value.Str { value: "playwright" })
+    plan.push("url", std.json.Value.Str { value: plan_url })
+    plan.push("steps", std.json.Value.List { items: clean_steps.items })
+    plan.push("timeoutMs", std.json.Value.from_u64(15000u64))
+    let candidate = plan.finish()
+    let valid = match (try { yaweb.lib.manifest_schema.validate_execution_plan_value(candidate.clone())? }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if valid { .Some(candidate) } else { .None }
 }
 
 priv fn build_fallback_from_form(form: std.json.Value, page_url: str) -> std.json.Value {
@@ -256,11 +370,152 @@ priv fn build_fallback_from_form(form: std.json.Value, page_url: str) -> std.jso
     plan.finish()
 }
 
+priv fn detect_auth_scheme(val: str) -> str {
+    let trimmed = val.trim()
+    if trimmed.is_empty() { return "" }
+    let sp = trimmed.find(" ") catch { _ => trimmed.len() }
+    if sp < trimmed.len() && sp > 0u64 {
+        return trimmed[0u64..sp].clone()
+    }
+    ""
+}
+
+pub fn analyze_har_entry_request_profile(entry: std.json.Value) -> yaweb.lib.manifest_schema.RequestProfile {
+    let req = entry.get("request") catch { _ => std.json.object().finish() }
+    let resp = entry.get("response") catch { _ => std.json.object().finish() }
+
+    let needs_cookie = false
+    let needs_authorization = false
+    let auth_header_name: Option<str> = Option.None
+    let auth_scheme: Option<str> = Option.None
+    let cookie_names: Vec<str> = Vec.new()
+    let cookie_seen: Set<str> = Set.new()
+
+    if req.get_view("headers") is .Some(hdrs) {
+        for i in 0..hdrs.len() {
+            let h = hdrs.at(i) catch { _ => std.json.Value.Null }
+            let raw_name = if h.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            let hval = if h.get_view("value") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let hname = yaweb.utils.text.ascii_lower(raw_name.trim())
+            if hname == "cookie" {
+                needs_cookie = true
+                let parsed_names = yaweb.lib.manifest_schema.parse_cookie_header_names(hval)
+                for j in 0..parsed_names.len() {
+                    if !cookie_seen.contains(parsed_names[j]) {
+                        let _ = cookie_seen.insert(parsed_names[j].clone())
+                        cookie_names.push(parsed_names[j].clone())
+                    }
+                }
+            } else if hname == "authorization" {
+                needs_authorization = true
+                auth_header_name = Option.Some("Authorization")
+                let sch = detect_auth_scheme(hval)
+                if !sch.is_empty() {
+                    auth_scheme = Option.Some(sch)
+                }
+            } else if hname == "x-api-key" || hname == "api-key" || hname == "x-auth-token" {
+                needs_authorization = true
+                if auth_header_name is .None {
+                    auth_header_name = Option.Some(raw_name.trim())
+                }
+                if auth_scheme is .None {
+                    auth_scheme = Option.Some("ApiKey")
+                }
+            } else if hname == "x-csrf-token" || hname == "x-xsrf-token" {
+                needs_cookie = true
+            }
+        }
+    }
+
+    // Check response headers & status for auth challenges or anti-bot / SPA indicators
+    let resp_status = if resp.get_view("status") is .Some(st) { st.as_i64() ?? 200i64 } else { 200i64 }
+    let resp_mime = yaweb.utils.text.ascii_lower(if resp.get_view("content") is .Some(c) {
+        if c.get_view("mimeType") is .Some(mt) { mt.as_str() ?? "" } else { "" }
+    } else { "" })
+    let resp_text = if resp.get_view("content") is .Some(c) {
+        if c.get_view("text") is .Some(t) { t.as_str() ?? "" } else { "" }
+    } else { "" }
+
+    if resp.get_view("headers") is .Some(rhdrs) {
+        for i in 0..rhdrs.len() {
+            let h = rhdrs.at(i) catch { _ => std.json.Value.Null }
+            let hname = yaweb.utils.text.ascii_lower(if h.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" })
+            let hval = if h.get_view("value") is .Some(v) { v.as_str() ?? "" } else { "" }
+            if hname == "www-authenticate" {
+                needs_authorization = true
+                if auth_header_name is .None { auth_header_name = Option.Some("Authorization") }
+                let sch = detect_auth_scheme(hval)
+                if !sch.is_empty() && auth_scheme is .None {
+                    auth_scheme = Option.Some(sch)
+                }
+            } else if hname == "set-cookie" {
+                let semi = hval.find(";") catch { _ => hval.len() }
+                let pair = hval[0u64..semi].trim()
+                let eq = pair.find("=") catch { _ => pair.len() }
+                if eq < pair.len() {
+                    let cname = pair[0u64..eq].trim()
+                    if !cname.is_empty() && !cookie_seen.contains(cname) {
+                        let _ = cookie_seen.insert(cname.clone())
+                        cookie_names.push(cname)
+                    }
+                }
+            }
+        }
+    }
+
+    if resp_status == 401i64 && !needs_cookie && !needs_authorization {
+        needs_authorization = true
+        if auth_header_name is .None { auth_header_name = Option.Some("Authorization") }
+    }
+
+    let needs_browser = false
+    let curl_viable = true
+    let browser_reason: Option<str> = Option.None
+
+    let low_body = yaweb.utils.text.ascii_lower(resp_text)
+    if (resp_status == 403i64 || resp_status == 503i64)
+        && (low_body.contains("cloudflare") || low_body.contains("just a moment") || low_body.contains("enable javascript") || low_body.contains("captcha"))
+    {
+        needs_browser = true
+        curl_viable = false
+        browser_reason = Option.Some("anti_bot_challenge")
+    } else if resp_mime.contains("html") && !resp_text.is_empty() {
+        let looks_spa = (low_body.contains("<div id=\"app\"") || low_body.contains("<div id=\"root\"") || low_body.contains("enable javascript to run"))
+            && low_body.contains("<script")
+            && resp_text.len() < 4096u64
+        if looks_spa {
+            needs_browser = true
+            curl_viable = false
+            browser_reason = Option.Some("spa_js_render")
+        }
+    }
+
+    let fetch_level = yaweb.lib.manifest_schema.compute_fetch_level(
+        needs_browser,
+        needs_cookie,
+        needs_authorization,
+    )
+    yaweb.lib.manifest_schema.RequestProfile {
+        fetch_level: fetch_level,
+        needs_browser: needs_browser,
+        needs_cookie: needs_cookie,
+        needs_authorization: needs_authorization,
+        auth_header_name: auth_header_name,
+        auth_scheme: auth_scheme,
+        cookie_names_json: yaweb.lib.manifest_schema.encode_string_list_json(cookie_names),
+        curl_viable: curl_viable,
+        preferred_executor: if needs_browser && !curl_viable { "browser" } else { "http" },
+        browser_reason: browser_reason,
+    }
+}
+
 priv fn compile_har_entry_to_manifest(
     entry: std.json.Value,
     site_id: str,
+    route_template_id: Option<str>,
     version: i64,
     acc: Option<std.json.Value>,
+    interactions: Option<std.json.Value>,
     action_override: str,
 ) -> yaweb.lib.manifest_schema.ActionManifest needs { std.sys.Random } fails { yaweb.utils.error.YawebError } {
     let req = entry.get("request") catch { _ => fail yaweb.utils.error.indexer_error("HAR entry missing request") }
@@ -272,6 +527,7 @@ priv fn compile_har_entry_to_manifest(
     let param_path = yaweb.service.indexer.route_clusterer.parameterize_path(pathname)
 
     let props = std.json.object()
+    let prop_set: Set<str> = Set.new()
     let req_set: Set<str> = Set.new()
     let req_list: Vec<std.json.Value> = Vec.new()
 
@@ -284,7 +540,10 @@ priv fn compile_har_entry_to_manifest(
         p_schema.push("type", std.json.Value.Str { value: "string" })
         p_schema.push("description", std.json.Value.Str { value: "Path parameter $pname" })
         p_schema.push("default", std.json.Value.Str { value: sample })
-        props.push(pname.clone(), p_schema.finish())
+        if !prop_set.contains(pname) {
+            let _ = prop_set.insert(pname.clone())
+            props.push(pname.clone(), p_schema.finish())
+        }
         if !req_set.contains(pname) {
             let _ = req_set.insert(pname.clone())
             req_list.push(std.json.Value.Str { value: pname.clone() })
@@ -308,18 +567,21 @@ priv fn compile_har_entry_to_manifest(
             let v_dec = ""
             std.enc.push_percent_decode_form_lossy(mut v_dec, raw_v)
             let pk = sanitize_action_name(k_dec)
-            props.push(pk.clone(), infer_property_schema(std.json.Value.Str { value: v_dec }))
+            if !prop_set.contains(pk) {
+                let _ = prop_set.insert(pk.clone())
+                props.push(pk.clone(), infer_property_schema(std.json.Value.Str { value: v_dec }))
+            }
             query_obj.push(k_dec, std.json.Value.Str { value: "{{$pk}}" })
             has_query = true
         }
     }
 
-    // 3. Body payload (JSON or form)
+    // 3. Body payload (JSON or application/x-www-form-urlencoded)
     let has_body = false
     let content_type = ""
     let body_template = std.json.Value.Null
     if req.get_view("postData") is .Some(pd) {
-        let mime = ascii_lower(if pd.get_view("mimeType") is .Some(m) { m.as_str() ?? "" } else { "" })
+        let mime = yaweb.utils.text.ascii_lower(if pd.get_view("mimeType") is .Some(m) { m.as_str() ?? "" } else { "" })
         let text = if pd.get_view("text") is .Some(t) { t.as_str() ?? "" } else { "" }
         if mime.contains("json") || text.trim().starts_with("{") {
             let parsed_body = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
@@ -330,7 +592,10 @@ priv fn compile_har_entry_to_manifest(
                         for i in 0..keys.len() {
                             let bk = keys[i].clone()
                             let pk = sanitize_action_name(bk)
-                            props.push(pk.clone(), infer_property_schema(values[i].clone()))
+                            if !prop_set.contains(pk) {
+                                let _ = prop_set.insert(pk.clone())
+                                props.push(pk.clone(), infer_property_schema(values[i].clone()))
+                            }
                             if !req_set.contains(pk) {
                                 let _ = req_set.insert(pk.clone())
                                 req_list.push(std.json.Value.Str { value: pk.clone() })
@@ -344,29 +609,78 @@ priv fn compile_har_entry_to_manifest(
                 content_type = "json"
                 has_body = true
             }
-        }
-    }
-
-    // 4. Auth detection
-    let requires_auth = false
-    if req.get_view("headers") is .Some(hdrs) {
-        for i in 0..hdrs.len() {
-            let h = hdrs.at(i) catch { _ => std.json.Value.Null }
-            let hname = ascii_lower(if h.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" })
-            if hname == "authorization" || hname == "x-api-key" || hname == "cookie" {
-                requires_auth = true
+        } else if mime.contains("x-www-form-urlencoded") || pd.get_view("params") is .Some(_) {
+            let bt = std.json.object()
+            let added_fields: u64 = 0u64
+            if pd.get_view("params") is .Some(params_v) && params_v.is_array() && params_v.len() > 0u64 {
+                for i in 0..params_v.len() {
+                    let pv = params_v.at(i) catch { _ => std.json.Value.Null }
+                    let bk = if pv.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                    if bk.is_empty() { continue }
+                    let bv = if pv.get_view("value") is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                    let pk = sanitize_action_name(bk)
+                    if !prop_set.contains(pk) {
+                        let _ = prop_set.insert(pk.clone())
+                        props.push(pk.clone(), infer_property_schema(std.json.Value.Str { value: bv }))
+                    }
+                    if !req_set.contains(pk) {
+                        let _ = req_set.insert(pk.clone())
+                        req_list.push(std.json.Value.Str { value: pk.clone() })
+                    }
+                    bt.push(bk, std.json.Value.Str { value: "{{$pk}}" })
+                    added_fields += 1u64
+                }
+            } else if !text.trim().is_empty() {
+                let pairs = text.split("&")
+                for i in 0..pairs.len() {
+                    let pair = pairs[i]
+                    if pair.is_empty() { continue }
+                    let eq = pair.find("=") catch { _ => pair.len() }
+                    let rk = pair[0u64..eq].clone()
+                    let rv = if eq + 1u64 <= pair.len() { pair[(eq + 1u64)..pair.len()].clone() } else { "" }
+                    let bk = ""
+                    let bv = ""
+                    std.enc.push_percent_decode_form_lossy(mut bk, rk)
+                    std.enc.push_percent_decode_form_lossy(mut bv, rv)
+                    if bk.is_empty() { continue }
+                    let pk = sanitize_action_name(bk)
+                    if !prop_set.contains(pk) {
+                        let _ = prop_set.insert(pk.clone())
+                        props.push(pk.clone(), infer_property_schema(std.json.Value.Str { value: bv }))
+                    }
+                    if !req_set.contains(pk) {
+                        let _ = req_set.insert(pk.clone())
+                        req_list.push(std.json.Value.Str { value: pk.clone() })
+                    }
+                    bt.push(bk, std.json.Value.Str { value: "{{$pk}}" })
+                    added_fields += 1u64
+                }
+            }
+            if added_fields > 0u64 {
+                body_template = bt.finish()
+                content_type = "form"
+                has_body = true
             }
         }
     }
 
-    // 5. Optional fallback Playwright plan from captured form
+    // 4. Request profile & auth detection (cookies, Authorization, API key, browser requirement)
+    let profile = analyze_har_entry_request_profile(entry.clone())
+    let requires_auth = profile.needs_cookie || profile.needs_authorization
+
+    // 5. Optional fallback Playwright plan (prefer recorded user interactions over static form heuristic)
     let fallback_opt: Option<std.json.Value> = .None
-    if acc is .Some(acc_val) {
-        let page_url = if acc_val.get_view("url") is .Some(u) { u.as_str() ?? req_url.clone() } else { req_url.clone() }
-        if acc_val.get_view("forms") is .Some(forms) && forms.len() > 0u64 {
-            let first_form = forms.at(0u64) catch { _ => std.json.Value.Null }
-            if first_form.is_object() && raw_method != "GET" {
-                fallback_opt = .Some(build_fallback_from_form(first_form, page_url))
+    if interactions is .Some(inter_val) {
+        fallback_opt = sanitize_browser_plan_from_interactions(inter_val, req_url)
+    }
+    if fallback_opt is .None {
+        if acc is .Some(acc_val) {
+            let page_url = if acc_val.get_view("url") is .Some(u) { u.as_str() ?? req_url.clone() } else { req_url.clone() }
+            if acc_val.get_view("forms") is .Some(forms) && forms.len() > 0u64 {
+                let first_form = forms.at(0u64) catch { _ => std.json.Value.Null }
+                if first_form.is_object() && raw_method != "GET" {
+                    fallback_opt = .Some(build_fallback_from_form(first_form, page_url))
+                }
             }
         }
     }
@@ -440,13 +754,43 @@ priv fn compile_har_entry_to_manifest(
         }
     }
 
+    // Append HTTP-compatible url_matches verify hints from interactions.json
+    if interactions is .Some(inter_val) {
+        if inter_val.get_view("verifyHints") is .Some(vh_list) && vh_list.is_array() {
+            for vi in 0..vh_list.len() {
+                let vh = vh_list.at(vi) catch { _ => std.json.Value.Null }
+                let vk = if vh.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+                if vk == "url_matches" {
+                    let pat = if vh.get_view("pattern") is .Some(p) { p.as_str() ?? "" } else { "" }
+                    if !pat.is_empty() {
+                        let r_u = std.json.object()
+                        r_u.push("kind", std.json.Value.Str { value: "url_matches" })
+                        r_u.push("pattern", std.json.Value.Str { value: pat })
+                        rules_vec.push(r_u.finish())
+                    }
+                }
+            }
+        }
+    }
+
     yaweb.lib.manifest_schema.ActionManifest {
         id: yaweb.utils.crypto.random_uuid(),
         site_id: site_id.clone(),
+        route_template_id: route_template_id.clone(),
         action_name: action_name.clone(),
         version: version,
         side_effect: infer_side_effect(raw_method, "$pathname $action_name"),
         requires_auth: requires_auth,
+        fetch_level: profile.fetch_level,
+        needs_browser: profile.needs_browser,
+        needs_cookie: profile.needs_cookie,
+        needs_authorization: profile.needs_authorization,
+        auth_header_name: profile.auth_header_name,
+        auth_scheme: profile.auth_scheme,
+        cookie_names_json: profile.cookie_names_json,
+        curl_viable: profile.curl_viable,
+        preferred_executor: profile.preferred_executor,
+        browser_reason: profile.browser_reason,
         status: .Draft,
         input_schema_json: input_obj.finish().encode(),
         execution_plan_json: plan_obj.finish().encode(),
@@ -456,15 +800,141 @@ priv fn compile_har_entry_to_manifest(
     }
 }
 
-pub fn compile_trace(
+priv fn compile_interactions_only_manifest(
+    interactions: std.json.Value,
+    site_id: str,
+    domain: str,
+    version: i64,
+    action_override: str,
+) -> Option<yaweb.lib.manifest_schema.ActionManifest> needs { std.sys.Random } {
+    let start_url = if interactions.get_view("startUrl") is .Some(u) { u.as_str() ?? "" } else { "" }
+    let .Some(plan_val) = sanitize_browser_plan_from_interactions(interactions.clone(), start_url) else {
+        return .None
+    }
+
+    let props = std.json.object()
+    let prop_set: Set<str> = Set.new()
+    let req_list: Vec<std.json.Value> = Vec.new()
+    if interactions.get_view("browserPlan") is .Some(bp) {
+        if bp.get_view("steps") is .Some(raw_steps) && raw_steps.is_array() {
+            for i in 0..raw_steps.len() {
+                let st = raw_steps.at(i) catch { _ => std.json.Value.Null }
+                let pn = if st.get_view("paramName") is .Some(p) { p.as_str() ?? "" } else { "" }
+                if pn.is_empty() || prop_set.contains(pn) { continue }
+                let _ = prop_set.insert(pn.clone())
+                let sv = if st.get_view("sampleValue") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let ps = std.json.object()
+                ps.push("type", std.json.Value.Str { value: "string" })
+                if st.get_view("label") is .Some(lv) && lv.as_str() is .Some(lbl) && !lbl.is_empty() {
+                    ps.push("description", std.json.Value.Str { value: lbl })
+                }
+                if !sv.is_empty() {
+                    ps.push("default", std.json.Value.Str { value: sv })
+                }
+                props.push(pn.clone(), ps.finish())
+                if st.get_view("required") is .Some(rv) && (rv.as_bool() ?? false) {
+                    req_list.push(std.json.Value.Str { value: pn })
+                }
+            }
+        }
+    }
+
+    let (_, _, pathname, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(start_url)
+    let param_path = yaweb.service.indexer.route_clusterer.parameterize_path(pathname)
+    let inter_name = if interactions.get_view("actionName") is .Some(a) { a.as_str() ?? "" } else { "" }
+    let action_name = if !action_override.trim().is_empty() {
+        sanitize_action_name(action_override)
+    } else if !inter_name.trim().is_empty() {
+        sanitize_action_name(inter_name)
+    } else {
+        derive_action_name("POST", param_path.pattern)
+    }
+
+    let input_obj = std.json.object()
+    input_obj.push("type", std.json.Value.Str { value: "object" })
+    input_obj.push("description", std.json.Value.Str { value: "Recorded browser flow on $domain" })
+    input_obj.push("properties", props.finish())
+    if !req_list.is_empty() {
+        input_obj.push("required", std.json.Value.List { items: req_list.items })
+    }
+
+    let rules_vec: Vec<std.json.Value> = Vec.new()
+    if interactions.get_view("verifyHints") is .Some(vh_list) && vh_list.is_array() {
+        for vi in 0..vh_list.len() {
+            let vh = vh_list.at(vi) catch { _ => std.json.Value.Null }
+            let vk = if vh.get_view("kind") is .Some(k) { k.as_str() ?? "" } else { "" }
+            if vk == "dom_selector_visible" {
+                let sel = if vh.get_view("selector") is .Some(s) { s.as_str() ?? "" } else { "" }
+                if !sel.is_empty() {
+                    let r = std.json.object()
+                    r.push("kind", std.json.Value.Str { value: "dom_selector_visible" })
+                    r.push("selector", std.json.Value.Str { value: sel })
+                    rules_vec.push(r.finish())
+                }
+            } else if vk == "url_matches" {
+                let pat = if vh.get_view("pattern") is .Some(p) { p.as_str() ?? "" } else { "" }
+                if !pat.is_empty() {
+                    let r = std.json.object()
+                    r.push("kind", std.json.Value.Str { value: "url_matches" })
+                    r.push("pattern", std.json.Value.Str { value: pat })
+                    rules_vec.push(r.finish())
+                }
+            }
+        }
+    }
+    if rules_vec.is_empty() {
+        let r_status = std.json.object()
+        r_status.push("kind", std.json.Value.Str { value: "http_status" })
+        r_status.push("expected", std.json.Value.from_i64(200i64))
+        rules_vec.push(r_status.finish())
+    }
+
+    let fetch_level = yaweb.lib.manifest_schema.compute_fetch_level(true, false, false)
+    .Some(yaweb.lib.manifest_schema.ActionManifest {
+        id: yaweb.utils.crypto.random_uuid(),
+        site_id: site_id.clone(),
+        route_template_id: .None,
+        action_name: action_name.clone(),
+        version: version,
+        side_effect: infer_side_effect("POST", "$pathname $action_name"),
+        requires_auth: false,
+        fetch_level: fetch_level,
+        needs_browser: true,
+        needs_cookie: false,
+        needs_authorization: false,
+        auth_header_name: .None,
+        auth_scheme: .None,
+        cookie_names_json: "[]",
+        curl_viable: false,
+        preferred_executor: "browser",
+        browser_reason: .Some("recorded_ui_flow"),
+        status: .Draft,
+        input_schema_json: input_obj.finish().encode(),
+        execution_plan_json: plan_val.encode(),
+        verify_rules_json: (std.json.Value.List { items: rules_vec.items }).encode(),
+        drift_score: 0.0,
+        created_at: "",
+    })
+}
+
+pub fn compile_trace_artifacts(
     mut handle: yaweb.db.client.DatabaseHandle,
-    trace_path: str,
+    artifacts: TraceArtifacts,
+    source_label: str,
     site_override: str = "",
     action_override: str = "",
     compile_all: bool = false,
-) -> CompileTraceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { yaweb.utils.error.YawebError } {
+) -> CompileTraceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.indexer.compiler", "compile_trace", "src/service/indexer/compiler.blood", "indexer")
+    let mon_ok = false
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.indexer.compiler", "compile_trace", "src/service/indexer/compiler.blood", "indexer", mon_start, mon_ok, source_label)
+    }
     let logger = yaweb.utils.logger.new("COMPIL")
-    let (har_opt, acc_opt, meta_opt) = load_trace_artifacts(trace_path)?
+    let har_opt = artifacts.har
+    let acc_opt = artifacts.accessibility
+    let inter_opt = artifacts.interactions
+    let meta_opt = artifacts.metadata
 
     let har_entries: Vec<std.json.Value> = Vec.new()
     if har_opt is .Some(har_val) {
@@ -486,10 +956,15 @@ pub fn compile_trace(
     }
 
     // Determine domain
-    let domain = ascii_lower(site_override.trim())
+    let domain = yaweb.utils.text.ascii_lower(site_override.trim())
     if domain.is_empty() {
         if meta_opt is .Some(mv) && mv.get_view("site") is .Some(sv) {
-            domain = ascii_lower((sv.as_str() ?? "").trim())
+            domain = yaweb.utils.text.ascii_lower((sv.as_str() ?? "").trim())
+        }
+    }
+    if domain.is_empty() {
+        if inter_opt is .Some(iv) && iv.get_view("site") is .Some(sv) {
+            domain = yaweb.utils.text.ascii_lower((sv.as_str() ?? "").trim())
         }
     }
     if domain.is_empty() {
@@ -507,6 +982,13 @@ pub fn compile_trace(
         fail yaweb.utils.error.indexer_error("Could not determine target site domain from trace; pass --site <domain>")
     }
 
+    let effective_action = action_override.trim()
+    if effective_action.is_empty() {
+        if meta_opt is .Some(mv) && mv.get_view("actionName") is .Some(av) {
+            effective_action = (av.as_str() ?? "").trim()
+        }
+    }
+
     let site = yaweb.db.queries.upsert_site(mut handle, domain, domain, "none", "active")?
 
     // Cluster URLs into route_templates
@@ -518,6 +1000,9 @@ pub fn compile_trace(
         }
     }
     if acc_opt is .Some(av) && av.get_view("url") is .Some(uv) && uv.as_str() is .Some(u) {
+        all_urls.push(u)
+    }
+    if inter_opt is .Some(iv) && iv.get_view("startUrl") is .Some(uv) && uv.as_str() is .Some(u) {
         all_urls.push(u)
     }
 
@@ -537,19 +1022,70 @@ pub fn compile_trace(
     if clusters.is_empty() && !recorded_host.is_empty() && recorded_host != domain {
         clusters = yaweb.service.indexer.route_clusterer.cluster_urls_to_route_templates(all_urls, recorded_host)
     }
+
+    // Build per-pattern request profiles & HTTP methods from HAR entries
+    let pattern_profile: Map<str, yaweb.lib.manifest_schema.RequestProfile> = Map.new()
+    let pattern_method: Map<str, str> = Map.new()
+    let detected_site_auth = ""
+    for i in 0..har_entries.len() {
+        let entry = har_entries[i].clone()
+        let req = entry.get("request") catch { _ => std.json.Value.Null }
+        let u = if req.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+        let (_, h, pathname, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(u)
+        if !host_matches_site(h, domain) && (recorded_host.is_empty() || !host_matches_site(h, recorded_host)) { continue }
+        let method = if req.get_view("method") is .Some(m) { m.as_str() ?? "GET" } else { "GET" }
+        let pat = yaweb.service.indexer.route_clusterer.parameterize_path(pathname).pattern
+        let prof = analyze_har_entry_request_profile(entry)
+
+        if prof.needs_cookie && detected_site_auth.is_empty() {
+            detected_site_auth = "cookie_vault"
+        }
+        if prof.needs_authorization {
+            let sch = prof.auth_scheme ?? ""
+            if yaweb.utils.text.ascii_lower(sch) == "apikey" {
+                detected_site_auth = "api_key"
+            } else {
+                detected_site_auth = "oauth"
+            }
+        }
+
+        if pattern_profile.lookup(pat) is .Some(prev) {
+            let new_rank = yaweb.lib.manifest_schema.fetch_level_rank(prof.fetch_level)
+            let prev_rank = yaweb.lib.manifest_schema.fetch_level_rank(prev.fetch_level)
+            if new_rank > prev_rank {
+                pattern_profile.insert(pat.clone(), prof)
+            }
+        } else {
+            pattern_profile.insert(pat.clone(), prof)
+        }
+        if !pattern_method.contains(pat) || method != "GET" {
+            pattern_method.insert(pat.clone(), method)
+        }
+    }
+
+    if !detected_site_auth.is_empty() && site.auth_type == "none" {
+        let _ = yaweb.db.queries.update_site_auth_type(mut handle, site.id, detected_site_auth) catch { _ => () }
+    }
+
     let saved_routes: Vec<yaweb.db.schema.route_templates.RouteTemplateRow> = Vec.new()
+    let pattern_to_route_id: Map<str, str> = Map.new()
     for i in 0..clusters.len() {
-        let r = yaweb.db.queries.upsert_route_template(
+        let pat = clusters[i].pattern
+        let prof = pattern_profile.lookup(pat) ?? yaweb.lib.manifest_schema.RequestProfile {}
+        let meth = pattern_method.lookup(pat) ?? "GET"
+        let r = yaweb.db.queries.upsert_route_template_profile(
             mut handle,
             site.id,
-            clusters[i].pattern,
+            pat,
             clusters[i].sample_url,
-            false,
+            meth,
+            prof,
         )?
+        pattern_to_route_id.insert(pat.clone(), r.id.clone())
         saved_routes.push(move r)
     }
 
-    // Score same-domain entries (also accepting recorded_host when --site overrides a localhost/staging URL)
+    // Score same-site entries (including subdomains such as api.<domain> and recorded_host overrides)
     let scored_idx: Vec<u64> = Vec.new()
     let scores: Vec<i64> = Vec.new()
     for i in 0..har_entries.len() {
@@ -557,10 +1093,10 @@ pub fn compile_trace(
         let resp = har_entries[i].get("response") catch { _ => std.json.Value.Null }
         let u = if req.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
         let (_, h, _, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(u)
-        if h != domain && (recorded_host.is_empty() || h != recorded_host) { continue }
+        if !host_matches_site(h, domain) && (recorded_host.is_empty() || !host_matches_site(h, recorded_host)) { continue }
 
         let method = if req.get_view("method") is .Some(m) { m.as_str() ?? "GET" } else { "GET" }
-        let resp_mime = ascii_lower(if resp.get_view("content") is .Some(c) {
+        let resp_mime = yaweb.utils.text.ascii_lower(if resp.get_view("content") is .Some(c) {
             if c.get_view("mimeType") is .Some(mt) { mt.as_str() ?? "" } else { "" }
         } else { "" })
         let status = if resp.get_view("status") is .Some(st) { st.as_i64() ?? 0i64 } else { 0i64 }
@@ -607,30 +1143,91 @@ pub fn compile_trace(
         }
     }
 
+    let manifests: Vec<yaweb.lib.manifest_schema.ActionManifest> = Vec.new()
+
+    // Fallback: if no HTTP entries exist in HAR, compile pure UI interaction flow as a Playwright manifest
     if unique_entries.is_empty() {
-        fail yaweb.utils.error.indexer_error("No compilable HTTP requests found in trace: $trace_path")
+        if inter_opt is .Some(inter_val) {
+            if compile_interactions_only_manifest(inter_val, site.id, domain, 1i64, effective_action) is .Some(prelim) {
+                let ver = yaweb.db.queries.get_next_manifest_version(mut handle, site.id, prelim.action_name)?
+                let candidate = yaweb.lib.manifest_schema.ActionManifest {
+                    id: prelim.id,
+                    site_id: prelim.site_id,
+                    route_template_id: prelim.route_template_id,
+                    action_name: prelim.action_name,
+                    version: ver,
+                    side_effect: prelim.side_effect,
+                    requires_auth: prelim.requires_auth,
+                    fetch_level: prelim.fetch_level,
+                    needs_browser: prelim.needs_browser,
+                    needs_cookie: prelim.needs_cookie,
+                    needs_authorization: prelim.needs_authorization,
+                    auth_header_name: prelim.auth_header_name,
+                    auth_scheme: prelim.auth_scheme,
+                    cookie_names_json: prelim.cookie_names_json,
+                    curl_viable: prelim.curl_viable,
+                    preferred_executor: prelim.preferred_executor,
+                    browser_reason: prelim.browser_reason,
+                    status: .Draft,
+                    input_schema_json: prelim.input_schema_json,
+                    execution_plan_json: prelim.execution_plan_json,
+                    verify_rules_json: prelim.verify_rules_json,
+                    drift_score: 0.0,
+                    created_at: "",
+                }
+                let saved = yaweb.db.queries.insert_action_manifest(mut handle, candidate)?
+                yaweb.utils.logger.log(logger, "Compiled draft UI manifest: ${site.domain}.${saved.action_name} v${saved.version} (${saved.id})")
+                manifests.push(move saved)
+                mon_ok = true
+                return CompileTraceResult {
+                    site: move site,
+                    route_templates: move saved_routes,
+                    manifests: move manifests,
+                }
+            }
+        }
+        fail yaweb.utils.error.indexer_error("No compilable HTTP requests or interaction steps found in trace: $source_label")
     }
 
     let limit = if compile_all { unique_entries.len() } else { 1u64 }
-    let manifests: Vec<yaweb.lib.manifest_schema.ActionManifest> = Vec.new()
 
     for idx in 0..limit {
-        let override_name = if idx == 0u64 { action_override } else { "" }
+        let override_name = if idx == 0u64 { effective_action } else { "" }
+        let entry_ref = unique_entries[idx].clone()
+        let req_ref = entry_ref.get("request") catch { _ => std.json.Value.Null }
+        let u_ref = if req_ref.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+        let (_, _, pathname_ref, _) = yaweb.service.indexer.route_clusterer.extract_url_parts(u_ref)
+        let pat_ref = yaweb.service.indexer.route_clusterer.parameterize_path(pathname_ref).pattern
+        let route_id_opt = pattern_to_route_id.lookup(pat_ref)
+
         let preliminary = compile_har_entry_to_manifest(
-            unique_entries[idx].clone(),
+            entry_ref,
             site.id,
+            route_id_opt,
             1i64,
             acc_opt.clone(),
+            inter_opt.clone(),
             override_name,
         )?
         let ver = yaweb.db.queries.get_next_manifest_version(mut handle, site.id, preliminary.action_name)?
         let candidate = yaweb.lib.manifest_schema.ActionManifest {
             id: preliminary.id,
             site_id: preliminary.site_id,
+            route_template_id: preliminary.route_template_id,
             action_name: preliminary.action_name,
             version: ver,
             side_effect: preliminary.side_effect,
             requires_auth: preliminary.requires_auth,
+            fetch_level: preliminary.fetch_level,
+            needs_browser: preliminary.needs_browser,
+            needs_cookie: preliminary.needs_cookie,
+            needs_authorization: preliminary.needs_authorization,
+            auth_header_name: preliminary.auth_header_name,
+            auth_scheme: preliminary.auth_scheme,
+            cookie_names_json: preliminary.cookie_names_json,
+            curl_viable: preliminary.curl_viable,
+            preferred_executor: preliminary.preferred_executor,
+            browser_reason: preliminary.browser_reason,
             status: .Draft,
             input_schema_json: preliminary.input_schema_json,
             execution_plan_json: preliminary.execution_plan_json,
@@ -639,13 +1236,36 @@ pub fn compile_trace(
             created_at: "",
         }
         let saved = yaweb.db.queries.insert_action_manifest(mut handle, candidate)?
-        yaweb.utils.logger.log(logger, "Compiled draft manifest: ${site.domain}.${saved.action_name} v${saved.version} (${saved.id})")
+        yaweb.utils.logger.log(logger, "Compiled draft manifest: ${site.domain}.${saved.action_name} v${saved.version} [${yaweb.lib.manifest_schema.fetch_level_to_str(saved.fetch_level)}] (${saved.id})")
         manifests.push(move saved)
     }
 
+    mon_ok = true
     CompileTraceResult {
         site: move site,
         route_templates: move saved_routes,
         manifests: move manifests,
     }
+}
+
+pub fn compile_trace_zip_bytes(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    zip_bytes: [u8],
+    site_override: str = "",
+    action_override: str = "",
+    compile_all: bool = false,
+) -> CompileTraceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let artifacts = load_trace_artifacts_from_zip_bytes(zip_bytes, "<uploaded.trace.zip>")?
+    compile_trace_artifacts(mut handle, artifacts, "<uploaded.trace.zip>", site_override, action_override, compile_all)?
+}
+
+pub fn compile_trace(
+    mut handle: yaweb.db.client.DatabaseHandle,
+    trace_path: str,
+    site_override: str = "",
+    action_override: str = "",
+    compile_all: bool = false,
+) -> CompileTraceResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, yaweb.service.monitor.PerfMonitor } fails { yaweb.utils.error.YawebError } {
+    let artifacts = load_trace_artifacts(trace_path)?
+    compile_trace_artifacts(mut handle, artifacts, trace_path, site_override, action_override, compile_all)?
 }

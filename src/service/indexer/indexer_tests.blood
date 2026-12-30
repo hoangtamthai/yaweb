@@ -20,7 +20,7 @@ test "parameterizes numeric IDs, UUIDs, and clusters URLs into route templates" 
 }
 
 test "compiles a trace.zip archive containing HAR + accessibility snapshot into SQLite draft manifest and route templates" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, yaweb.service.monitor.PerfMonitor.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("yaweb-idx-")?
         defer { let _ = tmp.close() catch { _ => () } }
 
@@ -57,5 +57,72 @@ test "compiles a trace.zip archive containing HAR + accessibility snapshot into 
 
         let persisted = yaweb.db.queries.list_manifests(mut handle, "", "draft")?
         assert persisted.len() == 1u64
+    }
+}
+
+test "compiles extension trace.zip with interactions.json, form-urlencoded postData, and subdomain API host" {
+    provide { std.sys.Host, yaweb.service.monitor.PerfMonitor.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("yaweb-ext-")?
+        defer { let _ = tmp.close() catch { _ => () } }
+
+        let har_json = r#"{"log":{"version":"1.2","entries":[
+            {"request":{"method":"POST","url":"https://api.travel.test/v1/trips/search","headers":[{"name":"Authorization","value":"[REDACTED]"}],"postData":{"mimeType":"application/x-www-form-urlencoded","text":"origin=Berlin&dest=Munich","params":[{"name":"origin","value":"Berlin"},{"name":"dest","value":"Munich"}]}},"response":{"status":200,"content":{"mimeType":"application/json","text":"{\"ok\":true,\"trips\":[]}"}}}
+        ]}}"#
+        let acc_json = r#"{"url":"https://www.travel.test/search","title":"Trip Search","forms":[],"interactiveElements":[]}"#
+        let inter_json = r##"{"schemaVersion":"1.0","site":"www.travel.test","startUrl":"https://www.travel.test/search","browserPlan":{"kind":"playwright","url":"https://www.travel.test/search","steps":[{"action":"fill","locator":{"strategy":"label","text":"Origin"},"value":"{{origin}}","paramName":"origin","sampleValue":"Berlin"},{"action":"click","locator":{"strategy":"role","role":"button","name":"Search"}}],"timeoutMs":15000},"verifyHints":[{"kind":"url_matches","pattern":"travel\\.test"},{"kind":"dom_selector_visible","selector":".trip-results"}]}"##
+        let meta_json = r#"{"site":"www.travel.test","actionName":"search_trips","startUrl":"https://www.travel.test/search","engine":"yaweb-extension"}"#
+
+        let archive = zip.Archive.new()
+        archive.put("recording.har", std.bytes.of_str(har_json).view_of(), .Deflated)?
+        archive.put("accessibility.json", std.bytes.of_str(acc_json).view_of(), .Deflated)?
+        archive.put("interactions.json", std.bytes.of_str(inter_json).view_of(), .Deflated)?
+        archive.put("metadata.json", std.bytes.of_str(meta_json).view_of(), .Deflated)?
+        let zip_bytes = archive.to_bytes()
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let compiled = yaweb.service.indexer.compiler.compile_trace_zip_bytes(mut handle, zip_bytes.view_of())?
+        assert compiled.site.domain == "www.travel.test"
+        assert compiled.manifests.len() == 1u64
+
+        let draft = compiled.manifests[0]
+        assert draft.action_name == "search_trips"
+        assert draft.requires_auth == true
+
+        let plan = std.json.Value.parse(draft.execution_plan_json)?
+        assert plan.get("kind")?.as_str() == .Some("http")
+        assert plan.get("contentType")?.as_str() == .Some("form")
+        assert plan.get("fallback")?.get("kind")?.as_str() == .Some("playwright")
+        assert plan.get("fallback")?.get("steps")?.len() == 2u64
+    }
+}
+
+test "compiles pure UI extension trace with interactions.json when no API HAR entries exist" {
+    provide { std.sys.Host, yaweb.service.monitor.PerfMonitor.Noop } {
+        let inter_json = r##"{"schemaVersion":"1.0","site":"portal.test","actionName":"submit_feedback","startUrl":"https://portal.test/feedback","browserPlan":{"kind":"playwright","url":"https://portal.test/feedback","steps":[{"action":"fill","locator":{"strategy":"testid","testId":"msg"},"value":"{{message}}","paramName":"message","sampleValue":"Great tool!","required":true},{"action":"click","locator":{"strategy":"role","role":"button","name":"Send"}}],"timeoutMs":15000},"verifyHints":[{"kind":"dom_selector_visible","selector":".thank-you"}]}"##
+        let meta_json = r#"{"site":"portal.test","startUrl":"https://portal.test/feedback","engine":"yaweb-extension"}"#
+
+        let archive = zip.Archive.new()
+        archive.put("recording.har", std.bytes.of_str("{\"log\":{\"entries\":[]}}").view_of(), .Deflated)?
+        archive.put("interactions.json", std.bytes.of_str(inter_json).view_of(), .Deflated)?
+        archive.put("metadata.json", std.bytes.of_str(meta_json).view_of(), .Deflated)?
+        let zip_bytes = archive.to_bytes()
+
+        let handle = yaweb.db.client.open_database(":memory:")?
+        defer yaweb.db.client.close_database(move handle)
+
+        let compiled = yaweb.service.indexer.compiler.compile_trace_zip_bytes(mut handle, zip_bytes.view_of())?
+        assert compiled.manifests.len() == 1u64
+        let draft = compiled.manifests[0]
+        assert draft.action_name == "submit_feedback"
+
+        let plan = std.json.Value.parse(draft.execution_plan_json)?
+        assert plan.get("kind")?.as_str() == .Some("playwright")
+        assert plan.get("steps")?.len() == 2u64
+
+        let rules = std.json.Value.parse(draft.verify_rules_json)?
+        assert rules.len() == 1u64
+        assert rules.at(0u64)?.get("kind")?.as_str() == .Some("dom_selector_visible")
     }
 }

@@ -21,13 +21,84 @@ pub fn seed_database(
         "active",
     )?
 
-    let _ = yaweb.db.queries.upsert_route_template(mut handle, site.id, "/demo/items/{id}", "$base_url/demo/items/42", false)?
-    let _ = yaweb.db.queries.upsert_route_template(mut handle, site.id, "/demo/bookings", "$base_url/demo/bookings", false)?
-    let _ = yaweb.db.queries.upsert_route_template(mut handle, site.id, "/demo/payments/charge", "$base_url/demo/payments/charge", false)?
+    let r_item = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/items/{id}", "$base_url/demo/items/42", "GET",
+        yaweb.lib.manifest_schema.RequestProfile { fetch_level: .HttpPublic, curl_viable: true, preferred_executor: "http" },
+        Option.Some(200i64),
+    )?
+    let r_book = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/bookings", "$base_url/demo/bookings", "POST",
+        yaweb.lib.manifest_schema.RequestProfile { fetch_level: .HttpPublic, curl_viable: true, preferred_executor: "http" },
+        Option.Some(201i64),
+    )?
+    let r_charge = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/payments/charge", "$base_url/demo/payments/charge", "POST",
+        yaweb.lib.manifest_schema.RequestProfile { fetch_level: .HttpPublic, curl_viable: true, preferred_executor: "http" },
+        Option.Some(201i64),
+    )?
+    let r_profile = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/account/profile", "$base_url/demo/account/profile", "GET",
+        yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .HttpCookie,
+            needs_browser: false,
+            needs_cookie: true,
+            needs_authorization: false,
+            auth_header_name: Option.Some("Cookie"),
+            auth_scheme: Option.Some("Cookie"),
+            cookie_names_json: r#"["yaweb_session"]"#,
+            curl_viable: true,
+            preferred_executor: "http",
+        },
+        Option.Some(401i64),
+    )?
+    let r_orders = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/admin/orders", "$base_url/demo/admin/orders", "GET",
+        yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .HttpAuth,
+            needs_browser: false,
+            needs_cookie: false,
+            needs_authorization: true,
+            auth_header_name: Option.Some("Authorization"),
+            auth_scheme: Option.Some("Bearer"),
+            cookie_names_json: "[]",
+            curl_viable: true,
+            preferred_executor: "http",
+        },
+        Option.Some(401i64),
+    )?
+    let r_spa = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/spa/catalog", "$base_url/demo/spa/catalog", "GET",
+        yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .BrowserPublic,
+            needs_browser: true,
+            needs_cookie: false,
+            needs_authorization: false,
+            curl_viable: false,
+            preferred_executor: "browser",
+            browser_reason: Option.Some("spa_js_render"),
+        },
+        Option.Some(200i64),
+    )?
+    let r_spa_acct = yaweb.db.queries.upsert_route_template_profile(
+        mut handle, site.id, "/demo/spa/account", "$base_url/demo/spa/account", "GET",
+        yaweb.lib.manifest_schema.RequestProfile {
+            fetch_level: .BrowserAuth,
+            needs_browser: true,
+            needs_cookie: true,
+            needs_authorization: false,
+            auth_header_name: Option.Some("Cookie"),
+            auth_scheme: Option.Some("Cookie"),
+            cookie_names_json: r#"["yaweb_session"]"#,
+            curl_viable: false,
+            preferred_executor: "browser",
+            browser_reason: Option.Some("spa_js_render"),
+        },
+        Option.Some(401i64),
+    )?
 
     let manifest_ids: Vec<str> = Vec.new()
 
-    // 1. Sample READ action
+    // 1. Sample READ action (L1: http_public, fast cURL)
     if yaweb.db.queries.get_latest_published_manifest(mut handle, site.domain, "get_item")? is .Some(existing) {
         manifest_ids.push(existing.manifest.id)
     } else {
@@ -38,10 +109,14 @@ pub fn seed_database(
         let read_m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
             id: yaweb.utils.crypto.random_uuid(),
             site_id: site.id.clone(),
+            route_template_id: Option.Some(r_item.id.clone()),
             action_name: "get_item",
             version: 1i64,
             side_effect: .Read,
             requires_auth: false,
+            fetch_level: .HttpPublic,
+            curl_viable: true,
+            preferred_executor: "http",
             status: .Published,
             input_schema_json: r#"{"type":"object","description":"Fetch an item from the Yaweb Demo Store by ID","properties":{"id":{"type":"string","description":"Item identifier","default":"42","minLength":1}},"required":["id"],"additionalProperties":false}"#,
             execution_plan_json: plan_json,
@@ -53,7 +128,7 @@ pub fn seed_database(
         manifest_ids.push(read_m.id)
     }
 
-    // 2. Sample WRITE_REVERSIBLE action
+    // 2. Sample WRITE_REVERSIBLE action (L1: http_public, fast cURL)
     if yaweb.db.queries.get_latest_published_manifest(mut handle, site.domain, "create_booking")? is .Some(existing) {
         manifest_ids.push(existing.manifest.id)
     } else {
@@ -64,10 +139,14 @@ pub fn seed_database(
         let write_m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
             id: yaweb.utils.crypto.random_uuid(),
             site_id: site.id.clone(),
+            route_template_id: Option.Some(r_book.id.clone()),
             action_name: "create_booking",
             version: 1i64,
             side_effect: .WriteReversible,
             requires_auth: false,
+            fetch_level: .HttpPublic,
+            curl_viable: true,
+            preferred_executor: "http",
             status: .Published,
             input_schema_json: r#"{"type":"object","description":"Create a reservation booking in the Yaweb Demo Store","properties":{"guest_name":{"type":"string","description":"Full name of the guest","minLength":1},"date":{"type":"string","description":"Reservation date in YYYY-MM-DD format","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"guests":{"type":"integer","description":"Number of guests","minimum":1,"maximum":20,"default":2}},"required":["guest_name","date"],"additionalProperties":false}"#,
             execution_plan_json: plan_json,
@@ -79,7 +158,7 @@ pub fn seed_database(
         manifest_ids.push(write_m.id)
     }
 
-    // 3. Sample WRITE_IRREVERSIBLE action
+    // 3. Sample WRITE_IRREVERSIBLE action (L1: http_public, fast cURL)
     if yaweb.db.queries.get_latest_published_manifest(mut handle, site.domain, "charge_payment")? is .Some(existing) {
         manifest_ids.push(existing.manifest.id)
     } else {
@@ -90,10 +169,14 @@ pub fn seed_database(
         let charge_m = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
             id: yaweb.utils.crypto.random_uuid(),
             site_id: site.id.clone(),
+            route_template_id: Option.Some(r_charge.id.clone()),
             action_name: "charge_payment",
             version: 1i64,
             side_effect: .WriteIrreversible,
             requires_auth: false,
+            fetch_level: .HttpPublic,
+            curl_viable: true,
+            preferred_executor: "http",
             status: .Published,
             input_schema_json: r#"{"type":"object","description":"Submit an irreversible payment charge (requires explicit approval token)","properties":{"order_id":{"type":"string","description":"Order ID to charge","minLength":1},"amount_cents":{"type":"integer","description":"Charge amount in cents","minimum":1},"currency":{"type":"string","enum":["USD","EUR","GBP"],"default":"USD"}},"required":["order_id","amount_cents"],"additionalProperties":false}"#,
             execution_plan_json: plan_json,
@@ -103,6 +186,132 @@ pub fn seed_database(
         })?
         yaweb.utils.logger.log(logger, "Seeded irreversible action: ${site.domain}.charge_payment (${charge_m.id})")
         manifest_ids.push(charge_m.id)
+    }
+
+    // 4-7. Additional draft demo manifests showcasing L2 (http_cookie), L3 (http_auth), L4 (browser_public), L5 (browser_auth)
+    let existing_site_manifests = yaweb.db.queries.list_manifests_by_site(mut handle, site.id)?
+    let existing_names: Set<str> = Set.new()
+    for i in 0..existing_site_manifests.len() {
+        let _ = existing_names.insert(existing_site_manifests[i].action_name.clone())
+    }
+
+    if !existing_names.contains("get_account_profile") {
+        let plan_json = r#"{"kind":"http","method":"GET","url":""#
+        plan_json.push("$base_url/demo/account/profile")
+        plan_json.push(r#"","headers":{"Accept":"application/json"},"timeoutMs":10000}"#)
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            route_template_id: Option.Some(r_profile.id.clone()),
+            action_name: "get_account_profile",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: true,
+            fetch_level: .HttpCookie,
+            needs_browser: false,
+            needs_cookie: true,
+            needs_authorization: false,
+            auth_header_name: Option.Some("Cookie"),
+            auth_scheme: Option.Some("Cookie"),
+            cookie_names_json: r#"["yaweb_session"]"#,
+            curl_viable: true,
+            preferred_executor: "http",
+            status: .Draft,
+            input_schema_json: r#"{"type":"object","description":"Fetch authenticated account profile via direct HTTP using session cookie","properties":{},"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.ok","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+    }
+
+    if !existing_names.contains("list_admin_orders") {
+        let plan_json = r#"{"kind":"http","method":"GET","url":""#
+        plan_json.push("$base_url/demo/admin/orders")
+        plan_json.push(r#"","headers":{"Accept":"application/json"},"timeoutMs":10000}"#)
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            route_template_id: Option.Some(r_orders.id.clone()),
+            action_name: "list_admin_orders",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: true,
+            fetch_level: .HttpAuth,
+            needs_browser: false,
+            needs_cookie: false,
+            needs_authorization: true,
+            auth_header_name: Option.Some("Authorization"),
+            auth_scheme: Option.Some("Bearer"),
+            cookie_names_json: "[]",
+            curl_viable: true,
+            preferred_executor: "http",
+            status: .Draft,
+            input_schema_json: r#"{"type":"object","description":"List admin orders via fast HTTP with Authorization Bearer token","properties":{},"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"http_status","expected":200},{"kind":"json_path_equals","path":"$.ok","expected":true}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+    }
+
+    if !existing_names.contains("browse_spa_catalog") {
+        let plan_json = r#"{"kind":"playwright","url":""#
+        plan_json.push("$base_url/demo/spa/catalog")
+        plan_json.push(r#"","steps":[{"action":"wait_for","selector":".spa-catalog-ready"},{"action":"extract_text","locator":{"strategy":"css","selector":".spa-catalog-ready"},"as":"catalog"}],"timeoutMs":15000}"#)
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            route_template_id: Option.Some(r_spa.id.clone()),
+            action_name: "browse_spa_catalog",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: false,
+            fetch_level: .BrowserPublic,
+            needs_browser: true,
+            needs_cookie: false,
+            needs_authorization: false,
+            curl_viable: false,
+            preferred_executor: "browser",
+            browser_reason: Option.Some("spa_js_render"),
+            status: .Draft,
+            input_schema_json: r#"{"type":"object","description":"Render client-side SPA catalog via blood-browser","properties":{},"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"dom_selector_visible","selector":".spa-catalog-ready"}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
+    }
+
+    if !existing_names.contains("view_spa_account") {
+        let plan_json = r#"{"kind":"playwright","url":""#
+        plan_json.push("$base_url/demo/spa/account")
+        plan_json.push(r#"","steps":[{"action":"wait_for","selector":".spa-account-ready"},{"action":"extract_text","locator":{"strategy":"css","selector":".spa-account-ready"},"as":"account"}],"timeoutMs":15000}"#)
+        let _ = yaweb.db.queries.insert_action_manifest(mut handle, yaweb.lib.manifest_schema.ActionManifest {
+            id: yaweb.utils.crypto.random_uuid(),
+            site_id: site.id.clone(),
+            route_template_id: Option.Some(r_spa_acct.id.clone()),
+            action_name: "view_spa_account",
+            version: 1i64,
+            side_effect: .Read,
+            requires_auth: true,
+            fetch_level: .BrowserAuth,
+            needs_browser: true,
+            needs_cookie: true,
+            needs_authorization: false,
+            auth_header_name: Option.Some("Cookie"),
+            auth_scheme: Option.Some("Cookie"),
+            cookie_names_json: r#"["yaweb_session"]"#,
+            curl_viable: false,
+            preferred_executor: "browser",
+            browser_reason: Option.Some("spa_js_render"),
+            status: .Draft,
+            input_schema_json: r#"{"type":"object","description":"Render authenticated SPA workspace via blood-browser + session cookie","properties":{},"additionalProperties":false}"#,
+            execution_plan_json: plan_json,
+            verify_rules_json: r#"[{"kind":"dom_selector_visible","selector":".spa-account-ready"}]"#,
+            drift_score: 0.0,
+            created_at: "",
+        })?
     }
 
     SeedResult {

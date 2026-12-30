@@ -1,7 +1,7 @@
 namespace yaweb.db.client_tests
 
-test "opens SQLite file in WAL mode with foreign_keys and 6 tables" {
-    provide { std.sys.Host } {
+test "opens SQLite file in WAL mode with foreign_keys and 7 tables" {
+    provide { std.sys.Host, yaweb.service.monitor.PerfMonitor.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("yaweb-db-")?
         defer { let _ = tmp.close() catch { _ => () } }
 
@@ -14,12 +14,50 @@ test "opens SQLite file in WAL mode with foreign_keys and 6 tables" {
         assert yaweb.db.client.foreign_keys_enabled(mut handle)
 
         let rows = handle.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
-        assert rows.len() == 6u64
+        assert rows.len() == 7u64
+    }
+}
+
+test "migrates legacy 6-table SQLite database and backfills browser vs HTTP fetch_level accurately" {
+    provide { std.sys.Host, yaweb.service.monitor.PerfMonitor.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("yaweb-mig-")?
+        defer { let _ = tmp.close() catch { _ => () } }
+
+        let db_file = std.path.join(tmp.path(), "legacy.db")
+        {
+            let legacy = bsqlite.Database.open_rw(db_file)?
+            defer bsqlite.Database.close(move legacy)
+            let _ = legacy.exec(r#"
+                CREATE TABLE sites (id TEXT PRIMARY KEY, domain TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, auth_type TEXT NOT NULL DEFAULT 'none', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+                CREATE TABLE route_templates (id TEXT PRIMARY KEY, site_id TEXT NOT NULL, pattern TEXT NOT NULL, sample_url TEXT NOT NULL, requires_auth INTEGER NOT NULL DEFAULT 0, last_crawled_at TEXT, UNIQUE (site_id, pattern));
+                CREATE TABLE action_manifests (id TEXT PRIMARY KEY, site_id TEXT NOT NULL, action_name TEXT NOT NULL, version INTEGER NOT NULL, side_effect TEXT NOT NULL, requires_auth INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'draft', input_schema TEXT NOT NULL, execution_plan TEXT NOT NULL, verify_rules TEXT NOT NULL, drift_score REAL NOT NULL DEFAULT 0.0, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE (site_id, action_name, version));
+                INSERT INTO sites (id, domain, display_name) VALUES ('s1', 'bahn.de', 'bahn.de');
+                INSERT INTO action_manifests (id, site_id, action_name, version, side_effect, requires_auth, status, input_schema, execution_plan, verify_rules)
+                  VALUES ('m_http', 's1', 'search_stations', 1, 'read', 0, 'draft', '{"type":"object","properties":{}}', '{"kind":"http","method":"GET","url":"https://www.bahn.de/web/api/reiseloesung/orte","fallback":{"kind":"playwright","url":"https://www.bahn.de/","steps":[]}}', '[{"kind":"http_status","expected":200}]');
+                INSERT INTO action_manifests (id, site_id, action_name, version, side_effect, requires_auth, status, input_schema, execution_plan, verify_rules)
+                  VALUES ('m_browser', 's1', 'search_connections', 1, 'read', 0, 'draft', '{"type":"object","properties":{}}', '{"kind":"playwright","url":"https://www.bahn.de/buchung/fahrplan/suche","steps":[]}', '[{"kind":"url_matches","pattern":"fahrplan"}]');
+            "#)?
+        }
+
+        let handle = yaweb.db.client.open_database(db_file)?
+        defer yaweb.db.client.close_database(move handle)
+
+        let .Some(m_http) = yaweb.db.queries.get_manifest_by_id(mut handle, "m_http")? else { assert false }
+        assert m_http.fetch_level == .HttpPublic
+        assert m_http.curl_viable
+        assert !m_http.needs_browser
+        assert m_http.preferred_executor == "http"
+
+        let .Some(m_browser) = yaweb.db.queries.get_manifest_by_id(mut handle, "m_browser")? else { assert false }
+        assert m_browser.fetch_level == .BrowserPublic
+        assert !m_browser.curl_viable
+        assert m_browser.needs_browser
+        assert m_browser.preferred_executor == "browser"
     }
 }
 
 test "seeds sample site idempotently and enforces transactional idempotency locks" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, yaweb.service.monitor.PerfMonitor.Noop } {
         let handle = yaweb.db.client.open_database(":memory:")?
         defer yaweb.db.client.close_database(move handle)
 
@@ -32,7 +70,26 @@ test "seeds sample site idempotently and enforces transactional idempotency lock
         let stats = yaweb.db.queries.get_dashboard_stats(mut handle)
         assert stats.total_sites == 1i64
         assert stats.published_manifests == 3i64
-        assert stats.total_routes == 3i64
+        assert stats.total_routes == 7i64
+
+        // Verify seeded routes span all 5 fetch levels (http_public -> browser_auth)
+        let routes = yaweb.db.queries.list_route_templates_by_site(mut handle, s1.site_id)?
+        assert routes.len() == 7u64
+        let saw_l1 = false
+        let saw_l2 = false
+        let saw_l3 = false
+        let saw_l4 = false
+        let saw_l5 = false
+        for i in 0..routes.len() {
+            match routes[i].fetch_level {
+                .HttpPublic => { saw_l1 = true },
+                .HttpCookie => { saw_l2 = true },
+                .HttpAuth => { saw_l3 = true },
+                .BrowserPublic => { saw_l4 = true },
+                .BrowserAuth => { saw_l5 = true },
+            }
+        }
+        assert saw_l1 && saw_l2 && saw_l3 && saw_l4 && saw_l5
 
         let manifest_id = s1.manifest_ids[1]
         let lock1 = yaweb.db.queries.acquire_idempotency_lock(mut handle, "idem-1", manifest_id, "hash-a", 600i64)?

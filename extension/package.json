@@ -1,0 +1,11 @@
+{
+  "name": "yaweb-flow-recorder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome and Firefox extension for recording web interaction flows, HAR traces, and DOM snapshots for yaweb (OpenAgentWeb).",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

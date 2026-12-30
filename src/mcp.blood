@@ -18,10 +18,15 @@ pub fn main() -> u8 {
         }
         defer yaweb.db.client.close_database(move handle)
 
-        yaweb.service.mcp.mcp_server.run_stdio_server(mut handle, runner_cfg) catch {
-            e => {
-                yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
-                return 1u8
+        let mon = yaweb.service.monitor.open_monitor(env.monitor_slow_ms, true)
+        defer yaweb.service.monitor.close_monitor(move mon)
+
+        provide { yaweb.service.monitor.PerfMonitor.Live(mon.share()) } {
+            yaweb.service.mcp.mcp_server.run_stdio_server(mut handle, runner_cfg) catch {
+                e => {
+                    yaweb.utils.logger.error(logger, yaweb.utils.error.format_error(e))
+                    return 1u8
+                }
             }
         }
         0u8

@@ -4,6 +4,8 @@ pub struct AuthCredentials {
     pub api_key: str = "",
     pub api_key_header: str = "X-API-Key",
     pub bearer_token: str = "",
+    pub authorization_header: str = "",
+    pub authorization_header_name: str = "Authorization",
     pub encrypted_cookie: str = "",
     pub cookie: str = "",
 }
@@ -15,6 +17,10 @@ pub struct HttpExecutionResult {
     pub json: std.json.Value,
     pub has_json: bool,
     pub text: str,
+    pub content_type: str = "",
+    pub www_authenticate: str = "",
+    pub location: str = "",
+    pub set_cookies: Vec<str> = [],
     pub error: Option<str>,
 }
 
@@ -33,12 +39,17 @@ priv fn parse_method(m: str) -> http.Method {
 pub fn execute_http_plan(
     plan: std.json.Value,
     input: std.json.Value,
-    auth_type: str = "none",
     creds: Option<AuthCredentials> = .None,
     vault_key: str = "",
     default_timeout_ms: u64 = 15000u64,
-) -> HttpExecutionResult needs { http.Client } {
+) -> HttpExecutionResult needs { http.Client, yaweb.service.monitor.PerfMonitor } {
     let raw_url = if plan.get_view("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+    let mon_start = yaweb.service.monitor.PerfMonitor.enter("service.runner.http_executor", "execute_http_plan", "src/service/runner/http_executor.blood", "runner")
+    let mon_ok = false
+    let mon_detail = raw_url.clone()
+    defer {
+        let _ = yaweb.service.monitor.PerfMonitor.finish("service.runner.http_executor", "execute_http_plan", "src/service/runner/http_executor.blood", "runner", mon_start, mon_ok, mon_detail)
+    }
     let rendered_url = yaweb.service.runner.template.interpolate_url(raw_url, input) catch {
         e => return HttpExecutionResult {
             ok: false, status: .None, final_url: raw_url, json: std.json.Value.Null, has_json: false, text: "", error: .Some(e.message),
@@ -90,22 +101,28 @@ pub fn execute_http_plan(
         }
     }
 
-    // Auth injection
+    // Auth injection — apply all supplied credentials (cookie, authorization, api_key) regardless of site.auth_type
     if creds is .Some(c) {
-        if auth_type == "api_key" && !c.api_key.is_empty() {
+        if !c.api_key.is_empty() {
             let hdr_name = if c.api_key_header.is_empty() { "X-API-Key" } else { c.api_key_header }
             let _ = req.headers.set(hdr_name, c.api_key) catch { _ => () }
-        } else if auth_type == "oauth" && !c.bearer_token.is_empty() {
-            let _ = req.headers.set("Authorization", "Bearer ${c.bearer_token}") catch { _ => () }
-        } else if auth_type == "cookie_vault" {
-            let cookie_val = if !c.encrypted_cookie.is_empty() {
-                yaweb.utils.crypto.decrypt_vault_secret(c.encrypted_cookie, vault_key) catch { _ => "" }
-            } else {
-                c.cookie
-            }
-            if !cookie_val.is_empty() {
-                let _ = req.headers.set("Cookie", cookie_val) catch { _ => () }
-            }
+        }
+        if !c.authorization_header.is_empty() {
+            let auth_hdr = if c.authorization_header_name.is_empty() { "Authorization" } else { c.authorization_header_name }
+            let _ = req.headers.set(auth_hdr, c.authorization_header) catch { _ => () }
+        } else if !c.bearer_token.is_empty() {
+            let auth_hdr = if c.authorization_header_name.is_empty() { "Authorization" } else { c.authorization_header_name }
+            let tok = c.bearer_token.trim()
+            let val = if tok.contains(" ") { tok } else { "Bearer $tok" }
+            let _ = req.headers.set(auth_hdr, val) catch { _ => () }
+        }
+        let cookie_val = if !c.encrypted_cookie.is_empty() {
+            yaweb.utils.crypto.decrypt_vault_secret(c.encrypted_cookie, vault_key) catch { _ => c.cookie.clone() }
+        } else {
+            c.cookie.clone()
+        }
+        if !cookie_val.is_empty() {
+            let _ = req.headers.set("Cookie", cookie_val) catch { _ => () }
         }
     }
 
@@ -163,6 +180,10 @@ pub fn execute_http_plan(
 
     let status_u64 = resp.status.to_u64()
     let final_url = if resp.url.is_empty() { rendered_url } else { resp.url.clone() }
+    let content_type = resp.header("content-type") ?? ""
+    let www_auth = resp.header("www-authenticate") ?? ""
+    let location = resp.header("location") ?? ""
+    let set_cookies = resp.headers.get_all("set-cookie")
     let text = resp.text() catch { _ => "" }
 
     let has_json = false
@@ -176,6 +197,8 @@ pub fn execute_http_plan(
         }
     }
 
+    mon_ok = resp.is_ok()
+    mon_detail = "$method_str $final_url -> $status_u64"
     HttpExecutionResult {
         ok: resp.is_ok(),
         status: .Some(status_u64),
@@ -183,6 +206,10 @@ pub fn execute_http_plan(
         json: parsed_json,
         has_json: has_json,
         text: text,
+        content_type: content_type,
+        www_authenticate: www_auth,
+        location: location,
+        set_cookies: move set_cookies,
         error: .None,
     }
 }
