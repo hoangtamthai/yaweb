@@ -1,5 +1,6 @@
 import {
   browserKind,
+  ensureAllSitesPermission,
   ensureOriginPermission,
   getActiveTab,
   hasDebugger,
@@ -9,7 +10,9 @@ import { extractHostname } from "./lib/flow_normalizer.js";
 
 const els = {
   browserTag: document.getElementById("browserTag"),
+  multiPill: document.getElementById("multiPill"),
   statusPill: document.getElementById("statusPill"),
+  optMultiSite: document.getElementById("optMultiSite"),
   siteInput: document.getElementById("siteInput"),
   actionInput: document.getElementById("actionInput"),
   controlsIdle: document.getElementById("controlsIdle"),
@@ -29,7 +32,8 @@ const els = {
   statSteps: document.getElementById("statSteps"),
   statForms: document.getElementById("statForms"),
   statPages: document.getElementById("statPages"),
-  statVerify: document.getElementById("statVerify"),
+  statSites: document.getElementById("statSites"),
+  capturedSitesBar: document.getElementById("capturedSitesBar"),
   feedbackBox: document.getElementById("feedbackBox"),
   serverUrlInput: document.getElementById("serverUrlInput"),
   serverDot: document.getElementById("serverDot"),
@@ -76,6 +80,10 @@ function renderState(state, activeTab) {
   const status = sess?.status || "idle";
   const isActive = status === "recording" || status === "paused";
   const hasSession = Boolean(sess);
+  const isMultiSite = isActive ? Boolean(sess?.multiSite) : Boolean(s.multiSite);
+
+  els.optMultiSite.checked = isMultiSite;
+  els.multiPill.classList.toggle("hidden", !isMultiSite && !(sess?.sites?.length > 1));
 
   els.statusPill.className = `status-pill status-${status}`;
   els.statusPill.textContent =
@@ -84,6 +92,7 @@ function renderState(state, activeTab) {
   els.controlsIdle.classList.toggle("hidden", isActive);
   els.controlsActive.classList.toggle("hidden", !isActive);
   els.btnPause.textContent = status === "paused" ? "Resume" : "Pause";
+  els.siteInput.placeholder = isMultiSite ? "all sites (auto)" : "example.com";
 
   if (sess) {
     if (document.activeElement !== els.siteInput && !els.siteInput.value) {
@@ -92,31 +101,63 @@ function renderState(state, activeTab) {
     if (document.activeElement !== els.actionInput && !els.actionInput.value && sess.actionName) {
       els.actionInput.value = sess.actionName;
     }
+    const siteList = Array.isArray(sess.sites) ? sess.sites : [];
+    const scopeLabel = sess.multiSite
+      ? `Multi-site (${siteList.length || 1} site${siteList.length === 1 ? "" : "s"})`
+      : sess.site;
     els.captureModeHint.textContent = isActive
-      ? `Capturing (${sess.captureMode}) · ${sess.endUrl || sess.startUrl}`
-      : `Captured ${sess.site} (${sess.captureMode})`;
+      ? `${scopeLabel} · ${sess.captureMode} · ${sess.endUrl || sess.startUrl || "waiting for tab…"}`
+      : `Captured ${scopeLabel} (${sess.captureMode})`;
+
+    if (siteList.length > 1 || (sess.multiSite && siteList.length > 0)) {
+      els.capturedSitesBar.classList.remove("hidden");
+      els.capturedSitesBar.innerHTML = "";
+      for (const item of siteList.slice(0, 6)) {
+        const chip = document.createElement("span");
+        chip.className = "site-chip";
+        const b = document.createElement("b");
+        b.textContent = item.site;
+        chip.appendChild(b);
+        chip.appendChild(document.createTextNode(` · ${item.requests}r/${item.interactions}s`));
+        els.capturedSitesBar.appendChild(chip);
+      }
+      if (siteList.length > 6) {
+        const more = document.createElement("span");
+        more.className = "site-chip";
+        more.textContent = `+${siteList.length - 6} more`;
+        els.capturedSitesBar.appendChild(more);
+      }
+    } else {
+      els.capturedSitesBar.classList.add("hidden");
+    }
   } else {
+    els.capturedSitesBar.classList.add("hidden");
     if (activeTab?.url && document.activeElement !== els.siteInput && !els.siteInput.value) {
       els.siteInput.value = extractHostname(activeTab.url);
     }
-    els.captureModeHint.textContent =
-      browserKind === "firefox"
+    els.captureModeHint.textContent = isMultiSite
+      ? "Multi-site mode: captures all open & newly navigated http(s) tabs"
+      : browserKind === "firefox"
         ? "Firefox native response-stream + DOM flow recorder"
         : "Chrome CDP + DOM flow recorder (HAR 1.2 + trace.zip)";
   }
 
-  const stats = sess?.stats || { requests: 0, apiRequests: 0, interactions: 0, forms: 0, pages: 0, verifyHints: 0 };
+  const stats = sess?.stats || { requests: 0, apiRequests: 0, interactions: 0, forms: 0, pages: 0, sites: 0 };
   els.statRequests.textContent = String(stats.requests || 0);
   els.statApi.textContent = String(stats.apiRequests || 0);
   els.statSteps.textContent = String(stats.interactions || 0);
   els.statForms.textContent = String(stats.forms || 0);
   els.statPages.textContent = String(stats.pages || 0);
-  els.statVerify.textContent = String(stats.verifyHints || 0);
+  els.statSites.textContent = String(stats.sites || 0);
 
   const canExport = hasSession && (stats.requests > 0 || stats.interactions > 0 || stats.pages > 0);
   els.btnExportZip.disabled = !canExport;
   els.btnExportHar.disabled = !canExport;
   els.btnCompile.disabled = !canExport;
+  els.btnCompile.textContent =
+    hasSession && (sess?.sites?.length || 0) > 1
+      ? `Compile ${sess.sites.length} Sites`
+      : "Compile to yaweb";
   els.btnOpenReview.disabled = !hasSession;
 }
 
@@ -155,6 +196,7 @@ async function persistSettings() {
     useCdpInChrome: els.optCdp.checked,
     showHud: els.optHud.checked,
     compileAll: els.optCompileAll.checked,
+    multiSite: els.optMultiSite.checked,
   };
   const resp = await sendRuntimeMessage({ type: "YAWEB_UPDATE_SETTINGS", settings: updated });
   if (resp?.ok) renderState(resp, null);
@@ -162,28 +204,67 @@ async function persistSettings() {
 }
 
 // --- Event Handlers ---
+els.optMultiSite.addEventListener("change", async () => {
+  hideFeedback();
+  const enabled = els.optMultiSite.checked;
+  if (enabled) {
+    // Request all-sites host permissions inside user gesture (critical for Firefox MV3)
+    const granted = await ensureAllSitesPermission();
+    if (!granted) {
+      els.optMultiSite.checked = false;
+      showFeedback("Host permission for http/https sites is required for multi-site capture.", "err");
+      return;
+    }
+  }
+  const resp = await sendRuntimeMessage({ type: "YAWEB_SET_MULTI_SITE", enabled });
+  if (resp?.ok) {
+    renderState(resp, null);
+    if (resp.session?.status === "recording") {
+      showFeedback(
+        enabled
+          ? "Multi-site enabled: now capturing across all http/https tabs & domains."
+          : "Single-site mode: locked recording back to the active tab.",
+        "ok",
+      );
+    }
+  }
+});
+
 els.btnStart.addEventListener("click", async () => {
   hideFeedback();
   try {
     const tab = await getActiveTab();
-    if (!tab?.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
-      showFeedback("Open an http:// or https:// website tab to record.", "err");
+    const multiSite = els.optMultiSite.checked;
+    const isWebTab = Boolean(tab?.url && (tab.url.startsWith("http://") || tab.url.startsWith("https://")));
+    if (!multiSite && !isWebTab) {
+      showFeedback("Open an http:// or https:// website tab to record, or enable Multi-Site mode.", "err");
       return;
     }
+
     // Request host permissions inside user gesture (critical for Firefox MV3)
-    await ensureOriginPermission(tab.url);
+    if (multiSite) {
+      await ensureAllSitesPermission();
+    } else if (isWebTab) {
+      await ensureOriginPermission(tab.url);
+    }
 
     const resp = await sendRuntimeMessage({
       type: "YAWEB_START_RECORDING",
       options: {
-        tabId: tab.id,
-        site: els.siteInput.value.trim() || extractHostname(tab.url),
+        tabId: tab?.id,
+        multiSite,
+        site: els.siteInput.value.trim() || (isWebTab ? extractHostname(tab.url) : ""),
         actionName: els.actionInput.value.trim(),
       },
     });
     if (!resp?.ok) throw new Error(resp?.error || "Failed to start recording");
     renderState(resp, tab);
-    showFeedback("Recording started! Interact with the page, then click Stop & Review.", "ok");
+    showFeedback(
+      multiSite
+        ? "Multi-site recording started! Browse across sites & tabs, then click Stop & Review."
+        : "Recording started! Interact with the page, then click Stop & Review.",
+      "ok",
+    );
   } catch (err) {
     showFeedback(err?.message || String(err), "err");
   }
@@ -248,6 +329,7 @@ els.btnCompile.addEventListener("click", async () => {
   hideFeedback();
   els.btnCompile.disabled = true;
   try {
+    const isMulti = Boolean(currentState?.session?.multiSite) || (currentState?.session?.sites?.length || 0) > 1;
     const resp = await sendRuntimeMessage({
       type: "YAWEB_COMPILE_TO_SERVER",
       options: {
@@ -255,15 +337,23 @@ els.btnCompile.addEventListener("click", async () => {
         actionName: els.actionInput.value.trim(),
         serverUrl: els.serverUrlInput.value.trim(),
         compileAll: els.optCompileAll.checked,
+        compileAllSites: isMulti,
       },
     });
     if (!resp?.ok) throw new Error(resp?.error || "Compilation failed");
     const count = resp.manifests?.length ?? 0;
-    const first = resp.manifests?.[0]?.action_name || "";
-    showFeedback(
-      `Compiled ${count} draft manifest${count === 1 ? "" : "s"} for ${resp.site}${first ? ` (${first})` : ""}!`,
-      "ok",
-    );
+    if (resp.multiSite && Array.isArray(resp.sites)) {
+      showFeedback(
+        `Compiled ${count} draft manifest${count === 1 ? "" : "s"} across ${resp.sites.length} site${resp.sites.length === 1 ? "" : "s"} (${resp.sites.join(", ")})!`,
+        "ok",
+      );
+    } else {
+      const first = resp.manifests?.[0]?.action_name || "";
+      showFeedback(
+        `Compiled ${count} draft manifest${count === 1 ? "" : "s"} for ${resp.site}${first ? ` (${first})` : ""}!`,
+        "ok",
+      );
+    }
   } catch (err) {
     showFeedback(`Compile error: ${err?.message || String(err)}`, "err");
   } finally {

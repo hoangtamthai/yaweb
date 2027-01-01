@@ -21,10 +21,11 @@
   const state = {
     active: false,
     paused: false,
+    multiSite: false,
     showHud: true,
     verifyPickMode: false,
     startedAtMs: Date.now(),
-    stats: { requests: 0, apiRequests: 0, interactions: 0, forms: 0, verifyHints: 0 },
+    stats: { requests: 0, apiRequests: 0, interactions: 0, forms: 0, verifyHints: 0, sites: 1 },
     lastStepId: null,
     lastStepAtMs: 0,
     lastUrl: window.location.href,
@@ -349,6 +350,7 @@
 
     return {
       url: window.location.href,
+      site: window.location.hostname.toLowerCase(),
       title: document.title || "",
       capturedAt: new Date().toISOString(),
       headings,
@@ -385,6 +387,7 @@
       id,
       timestamp: Date.now(),
       isoTime: new Date().toISOString(),
+      site: window.location.hostname.toLowerCase(),
       pageUrl: window.location.href,
       pageTitle: document.title || "",
       ...interaction,
@@ -423,6 +426,7 @@
             kind: "dom_selector_visible",
             selector,
             sampleText,
+            site: window.location.hostname.toLowerCase(),
             pageUrl: window.location.href,
             description: sampleText ? `Visible: ${sampleText.slice(0, 50)}` : `Visible: ${selector}`,
           },
@@ -569,6 +573,7 @@
         type: "YAWEB_PAGE_NETWORK",
         entry: {
           ...payload,
+          site: window.location.hostname.toLowerCase(),
           triggeredByStepId,
         },
       });
@@ -694,6 +699,18 @@
           50% { opacity: 0.4; transform: scale(1.25); }
         }
         .brand { font-weight: 700; letter-spacing: 0.02em; color: #fff1e3; }
+        .multi-tag {
+          display: none;
+          background: #e67c9930;
+          color: #e67c99;
+          border: 1px solid #e67c9980;
+          border-radius: 999px;
+          padding: 2px 6px;
+          font-size: 9px;
+          font-weight: 700;
+          letter-spacing: 0.05em;
+        }
+        .pill.multi .multi-tag { display: inline-block; }
         .meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #fff1e3aa; }
         .btn {
           background: #393939;
@@ -714,6 +731,7 @@
       <div class="pill" id="pill">
         <span class="dot"></span>
         <span class="brand">yaweb</span>
+        <span class="multi-tag">MULTI</span>
         <span class="meta" id="timer">00:00</span>
         <span class="meta" id="counts">0 req · 0 steps</span>
         <button class="btn" id="btnVerify" title="Click any page element to add a dom_selector_visible verify rule">Verify</button>
@@ -782,9 +800,13 @@
     const pill = hudRoot.getElementById("pill");
     pill.classList.toggle("paused", state.paused);
     pill.classList.toggle("picking", state.verifyPickMode);
+    pill.classList.toggle("multi", state.multiSite);
 
     hudRoot.getElementById("timer").textContent = formatElapsed(Date.now() - state.startedAtMs);
-    hudRoot.getElementById("counts").textContent = `${state.stats.requests || 0} req · ${state.stats.interactions || 0} steps`;
+    const siteCount = state.stats.sites || 0;
+    const siteSuffix = state.multiSite || siteCount > 1 ? ` · ${siteCount} site${siteCount === 1 ? "" : "s"}` : "";
+    hudRoot.getElementById("counts").textContent =
+      `${state.stats.requests || 0} req · ${state.stats.interactions || 0} steps${siteSuffix}`;
 
     const btnVerify = hudRoot.getElementById("btnVerify");
     btnVerify.classList.toggle("btn-active", state.verifyPickMode);
@@ -802,6 +824,7 @@
       const wasActive = state.active;
       state.active = Boolean(msg.active);
       state.paused = Boolean(msg.paused);
+      if (typeof msg.multiSite === "boolean") state.multiSite = msg.multiSite;
       if (typeof msg.showHud === "boolean") state.showHud = msg.showHud;
       if (msg.startedAtMs) state.startedAtMs = msg.startedAtMs;
       if (msg.stats) state.stats = { ...state.stats, ...msg.stats };
@@ -839,6 +862,7 @@
           if (resp?.active) {
             state.active = true;
             state.paused = Boolean(resp.paused);
+            state.multiSite = Boolean(resp.multiSite);
             state.showHud = resp.showHud !== false;
             state.startedAtMs = resp.startedAtMs || Date.now();
             if (resp.stats) state.stats = resp.stats;

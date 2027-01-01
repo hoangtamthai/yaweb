@@ -18,10 +18,21 @@
           <div class="brand-sub">Flow &amp; HAR Recorder · <span id="browserTag">Browser</span></div>
         </div>
       </div>
-      <span id="statusPill" class="status-pill status-idle">IDLE</span>
+      <div class="header-pills">
+        <span id="multiPill" class="status-pill status-multi hidden">MULTI</span>
+        <span id="statusPill" class="status-pill status-idle">IDLE</span>
+      </div>
     </header>
 
     <section class="card">
+      <div class="multi-site-bar">
+        <div class="multi-site-copy">
+          <label for="optMultiSite" class="multi-site-title">Across multiple sites &amp; tabs</label>
+          <span class="multi-site-sub">Capture flows spanning multiple domains and tabs</span>
+        </div>
+        <input id="optMultiSite" type="checkbox" class="switch" />
+      </div>
+
       <div class="field-grid">
         <label class="field">
           <span>Target Site</span>
@@ -68,10 +79,12 @@
         <div class="stat-lbl">Pages</div>
       </div>
       <div class="stat">
-        <div class="stat-val" id="statVerify">0</div>
-        <div class="stat-lbl">Verify</div>
+        <div class="stat-val" id="statSites">0</div>
+        <div class="stat-lbl">Sites</div>
       </div>
     </section>
+
+    <div id="capturedSitesBar" class="sites-strip hidden"></div>
 
     <section class="card">
       <div class="section-head">

@@ -439,6 +439,7 @@ export function buildHarDocument(session, options = {}) {
   const redactSecrets = options.redactSecrets !== false;
   const excludeStaticAssets = options.excludeStaticAssets !== false;
   const onlySelectedIds = options.selectedRequestIds instanceof Set ? options.selectedRequestIds : null;
+  const filterSite = String(options.filterSite || "").trim().toLowerCase();
   const maxBodyBytes = options.maxBodyBytes || DEFAULT_MAX_BODY_BYTES;
   const browserName = options.browserName || (session?.browser === "firefox" ? "Firefox" : "Chrome");
   const extensionVersion = options.extensionVersion || session?.extensionVersion || "0.1.0";
@@ -448,8 +449,19 @@ export function buildHarDocument(session, options = {}) {
   const rawPages = Array.isArray(session?.pages) ? session.pages : [];
 
   rawPages.forEach((p, idx) => {
-    const id = `page_${idx + 1}`;
     const url = p.url || "";
+    let pageHost = String(p.site || "").toLowerCase();
+    if (!pageHost && isHttpUrl(url)) {
+      try {
+        pageHost = new URL(url).hostname.toLowerCase();
+      } catch {
+        pageHost = "";
+      }
+    }
+    if (filterSite && pageHost && !hostMatchesSite(pageHost, filterSite)) {
+      return;
+    }
+    const id = `page_${pages.length + 1}`;
     if (url && !pageIdByUrl.has(url)) {
       pageIdByUrl.set(url, id);
     }
@@ -462,18 +474,29 @@ export function buildHarDocument(session, options = {}) {
         onLoad: -1,
       },
       _url: url,
+      _site: pageHost || undefined,
+      _tabId: p.tabId ?? undefined,
     });
   });
 
   if (pages.length === 0 && session?.startUrl) {
-    pages.push({
-      startedDateTime: session.startedAt || new Date().toISOString(),
-      id: "page_1",
-      title: session.startTitle || session.startUrl,
-      pageTimings: { onContentLoad: -1, onLoad: -1 },
-      _url: session.startUrl,
-    });
-    pageIdByUrl.set(session.startUrl, "page_1");
+    let startHost = "";
+    try {
+      startHost = new URL(session.startUrl).hostname.toLowerCase();
+    } catch {
+      startHost = "";
+    }
+    if (!filterSite || !startHost || hostMatchesSite(startHost, filterSite)) {
+      pages.push({
+        startedDateTime: session.startedAt || new Date().toISOString(),
+        id: "page_1",
+        title: session.startTitle || session.startUrl,
+        pageTimings: { onContentLoad: -1, onLoad: -1 },
+        _url: session.startUrl,
+        _site: startHost || undefined,
+      });
+      pageIdByUrl.set(session.startUrl, "page_1");
+    }
   }
 
   const mergedRequests = mergeCapturedRequests(session?.requests || []);
@@ -485,6 +508,20 @@ export function buildHarDocument(session, options = {}) {
     }
     if (excludeStaticAssets && (isStaticAssetUrl(req.url) || isStaticResourceType(req.resourceType))) {
       continue;
+    }
+    let reqHost = "";
+    try {
+      reqHost = new URL(req.url).hostname.toLowerCase();
+    } catch {
+      reqHost = "";
+    }
+    const reqPageHost = String(req.site || "").toLowerCase();
+    if (filterSite) {
+      const matchesReqHost = reqHost && hostMatchesSite(reqHost, filterSite);
+      const matchesPageSite = reqPageHost && hostMatchesSite(reqPageHost, filterSite);
+      if (!matchesReqHost && !matchesPageSite) {
+        continue;
+      }
     }
 
     const safeUrl = redactUrlQueryIfNeeded(req.url, redactSecrets);
@@ -578,6 +615,9 @@ export function buildHarDocument(session, options = {}) {
         sources: req.sources || [req.source || "unknown"],
         triggeredByStepId: req.triggeredByStepId || null,
         pageUrl: req.pageUrl || null,
+        site: reqPageHost || reqHost || null,
+        requestHost: reqHost || null,
+        tabId: req.tabId ?? null,
         isApi: isLikelyApiEntry(req),
       },
     };

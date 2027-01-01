@@ -9,7 +9,7 @@
  *   - metadata.json       (site, startUrl, endUrl, stats, engine, redaction flags)
  */
 
-import { buildHarDocument, isLikelyApiEntry, REDACTED_VALUE } from "./har_builder.js";
+import { buildHarDocument, hostMatchesSite, isLikelyApiEntry, REDACTED_VALUE } from "./har_builder.js";
 import { createZipBytes } from "./zip_writer.js";
 
 export function sanitizeFilename(input) {
@@ -36,6 +36,127 @@ export function extractHostname(rawUrl) {
   } catch {
     return "";
   }
+}
+
+/**
+ * Discover all distinct visited sites across a session's pages, interactions, and requests,
+ * preserving first-seen order and per-site activity counts.
+ */
+export function extractCapturedSites(session) {
+  const bySite = new Map();
+  const ensure = (rawDomain) => {
+    const d = String(rawDomain || "").trim().toLowerCase();
+    if (!d) return null;
+    if (!bySite.has(d)) {
+      bySite.set(d, {
+        site: d,
+        requests: 0,
+        apiRequests: 0,
+        interactions: 0,
+        pages: 0,
+        forms: 0,
+        verifyHints: 0,
+        firstUrl: "",
+      });
+    }
+    return bySite.get(d);
+  };
+
+  if (session?.site) {
+    const entry = ensure(session.site);
+    if (entry && !entry.firstUrl && session.startUrl) entry.firstUrl = session.startUrl;
+  }
+
+  for (const p of Array.isArray(session?.pages) ? session.pages : []) {
+    const host = String(p.site || extractHostname(p.url || "")).toLowerCase();
+    const entry = ensure(host);
+    if (!entry) continue;
+    entry.pages += 1;
+    entry.forms += Array.isArray(p.forms) ? p.forms.length : 0;
+    if (!entry.firstUrl && p.url) entry.firstUrl = p.url;
+  }
+
+  for (const ev of Array.isArray(session?.interactions) ? session.interactions : []) {
+    const host = String(ev.site || extractHostname(ev.pageUrl || ev.url || "")).toLowerCase();
+    const entry = ensure(host);
+    if (!entry) continue;
+    entry.interactions += 1;
+    if (!entry.firstUrl && (ev.pageUrl || ev.url)) entry.firstUrl = ev.pageUrl || ev.url;
+  }
+
+  for (const vh of Array.isArray(session?.verifyHints) ? session.verifyHints : []) {
+    const host = String(vh.site || extractHostname(vh.pageUrl || "")).toLowerCase();
+    const entry = ensure(host);
+    if (entry) entry.verifyHints += 1;
+  }
+
+  // Attribute requests to an already-known visited site if hostMatchesSite matches (e.g. api.example.com -> www.example.com),
+  // otherwise record the page/request site directly.
+  const knownSites = Array.from(bySite.keys());
+  for (const req of Array.isArray(session?.requests) ? session.requests : []) {
+    const pageSite = String(req.site || extractHostname(req.pageUrl || "")).toLowerCase();
+    const reqHost = extractHostname(req.url || "");
+    let bucketKey = pageSite && bySite.has(pageSite) ? pageSite : "";
+    if (!bucketKey && reqHost) {
+      bucketKey = knownSites.find((s) => hostMatchesSite(reqHost, s)) || pageSite || reqHost;
+    }
+    const entry = ensure(bucketKey);
+    if (!entry) continue;
+    entry.requests += 1;
+    if (isLikelyApiEntry(req)) entry.apiRequests += 1;
+    if (!entry.firstUrl && (req.pageUrl || req.url)) entry.firstUrl = req.pageUrl || req.url;
+  }
+
+  return Array.from(bySite.values());
+}
+
+/**
+ * Create a scoped view of a session containing only pages, interactions, requests,
+ * and verify hints belonging to `targetSite`.
+ */
+export function filterSessionBySite(session, targetSite) {
+  const site = String(targetSite || "").trim().toLowerCase();
+  if (!session || !site) return session;
+
+  const matchesUrlOrSite = (explicitSite, url) => {
+    const s = String(explicitSite || "").toLowerCase();
+    const h = extractHostname(url || "");
+    return (s && hostMatchesSite(s, site)) || (h && hostMatchesSite(h, site));
+  };
+
+  const pages = (Array.isArray(session.pages) ? session.pages : []).filter((p) =>
+    matchesUrlOrSite(p.site, p.url),
+  );
+  const interactions = (Array.isArray(session.interactions) ? session.interactions : []).filter((ev) =>
+    matchesUrlOrSite(ev.site, ev.pageUrl || ev.url),
+  );
+  const requests = (Array.isArray(session.requests) ? session.requests : []).filter((r) =>
+    matchesUrlOrSite(r.site, r.pageUrl) || matchesUrlOrSite("", r.url),
+  );
+  const verifyHints = (Array.isArray(session.verifyHints) ? session.verifyHints : []).filter((vh) =>
+    matchesUrlOrSite(vh.site, vh.pageUrl),
+  );
+
+  const startUrl =
+    pages[0]?.url ||
+    interactions.find((e) => e.pageUrl || e.url)?.pageUrl ||
+    interactions.find((e) => e.url)?.url ||
+    requests[0]?.pageUrl ||
+    requests[0]?.url ||
+    session.startUrl ||
+    "";
+  const endUrl = pages[pages.length - 1]?.url || startUrl;
+
+  return {
+    ...session,
+    site,
+    startUrl,
+    endUrl,
+    pages,
+    interactions,
+    requests,
+    verifyHints,
+  };
 }
 
 function locatorKey(loc) {
@@ -287,31 +408,45 @@ export function buildAccessibilitySnapshot(session, coalescedInteractions = [], 
 /**
  * Assemble all four trace artifacts (HAR, accessibility, interactions, metadata)
  * plus suggested filenames and summary stats.
+ * Supports optional `options.filterSite` to scope a multi-site session to a single domain.
  */
 export function buildTraceBundle(session, options = {}) {
   const redactSecrets = options.redactSecrets !== false;
   const excludeStaticAssets = options.excludeStaticAssets !== false;
+  const filterSite = String(options.filterSite || "").trim().toLowerCase();
+  const workingSession = filterSite ? filterSessionBySite(session, filterSite) : session;
 
-  const site =
-    (options.site || session?.site || extractHostname(session?.startUrl || "") || "recorded.site")
-      .trim()
-      .toLowerCase();
-  const actionName = sanitizeActionName(options.actionName || session?.actionName || "");
+  const capturedSites = extractCapturedSites(workingSession);
+  const site = (
+    filterSite ||
+    options.site ||
+    workingSession?.site ||
+    capturedSites[0]?.site ||
+    extractHostname(workingSession?.startUrl || "") ||
+    "recorded.site"
+  )
+    .trim()
+    .toLowerCase();
+  const actionName = sanitizeActionName(options.actionName || workingSession?.actionName || "");
 
-  const har = buildHarDocument(session, {
+  const har = buildHarDocument(workingSession, {
     ...options,
+    filterSite,
     redactSecrets,
     excludeStaticAssets,
   });
 
-  const coalesced = coalesceInteractions(session?.interactions || [], options);
-  const startUrl = session?.startUrl || har.log.pages[0]?._url || "";
-  const endUrl = session?.endUrl || session?.pages?.[session.pages.length - 1]?.url || startUrl;
+  const coalesced = coalesceInteractions(workingSession?.interactions || [], options);
+  const startUrl = workingSession?.startUrl || har.log.pages[0]?._url || "";
+  const endUrl =
+    workingSession?.endUrl ||
+    workingSession?.pages?.[workingSession.pages.length - 1]?.url ||
+    startUrl;
   const browserSteps = buildBrowserSteps(coalesced, startUrl);
-  const accessibility = buildAccessibilitySnapshot(session, coalesced, { redactSecrets });
+  const accessibility = buildAccessibilitySnapshot(workingSession, coalesced, { redactSecrets });
 
   const verifyHints = [];
-  const rawVerify = Array.isArray(session?.verifyHints) ? session.verifyHints : [];
+  const rawVerify = Array.isArray(workingSession?.verifyHints) ? workingSession.verifyHints : [];
   for (const vh of rawVerify) {
     if (vh && vh.kind === "dom_selector_visible" && vh.selector) {
       verifyHints.push({
@@ -320,23 +455,30 @@ export function buildTraceBundle(session, options = {}) {
         description: vh.description || "",
         sampleText: vh.sampleText || "",
         pageUrl: vh.pageUrl || endUrl,
+        site: vh.site || extractHostname(vh.pageUrl || endUrl),
       });
     } else if (vh && vh.kind === "url_matches" && vh.pattern) {
       verifyHints.push({
         kind: "url_matches",
         pattern: vh.pattern,
+        site: vh.site || site,
       });
     }
   }
 
+  const isMultiSiteBundle = !filterSite && (Boolean(workingSession?.multiSite) || capturedSites.length > 1);
+  const siteList = capturedSites.map((s) => s.site);
+
   const interactions = {
     schemaVersion: "1.0",
     site,
+    sites: siteList.length > 0 ? siteList : [site],
+    multiSite: isMultiSiteBundle,
     actionName: actionName || null,
     startUrl,
     endUrl,
-    recordedAt: session?.startedAt || new Date().toISOString(),
-    endedAt: session?.endedAt || new Date().toISOString(),
+    recordedAt: workingSession?.startedAt || new Date().toISOString(),
+    endedAt: workingSession?.endedAt || new Date().toISOString(),
     steps: coalesced,
     browserPlan: {
       kind: "playwright",
@@ -351,31 +493,34 @@ export function buildTraceBundle(session, options = {}) {
   const visitedUrls = Array.from(
     new Set([
       ...(startUrl ? [startUrl] : []),
-      ...(Array.isArray(session?.pages) ? session.pages.map((p) => p.url).filter(Boolean) : []),
+      ...(Array.isArray(workingSession?.pages) ? workingSession.pages.map((p) => p.url).filter(Boolean) : []),
       ...(endUrl ? [endUrl] : []),
     ]),
   );
 
-  const startedMs = session?.startedAt ? Date.parse(session.startedAt) : Date.now();
-  const endedMs = session?.endedAt ? Date.parse(session.endedAt) : Date.now();
+  const startedMs = workingSession?.startedAt ? Date.parse(workingSession.startedAt) : Date.now();
+  const endedMs = workingSession?.endedAt ? Date.parse(workingSession.endedAt) : Date.now();
   const durationMs = Math.max(0, Number.isFinite(endedMs - startedMs) ? endedMs - startedMs : 0);
 
   const metadata = {
     schemaVersion: "1.0",
     site,
+    sites: siteList.length > 0 ? siteList : [site],
+    multiSite: isMultiSiteBundle,
     actionName: actionName || undefined,
     startUrl,
     endUrl,
-    recordedAt: session?.startedAt || new Date().toISOString(),
-    endedAt: session?.endedAt || new Date().toISOString(),
+    recordedAt: workingSession?.startedAt || new Date().toISOString(),
+    endedAt: workingSession?.endedAt || new Date().toISOString(),
     durationMs,
     engine: "yaweb-extension",
-    browser: session?.browser || "chrome",
-    captureMode: session?.captureMode || "hybrid",
-    extensionVersion: session?.extensionVersion || "0.1.0",
+    browser: workingSession?.browser || "chrome",
+    captureMode: workingSession?.captureMode || "hybrid",
+    extensionVersion: workingSession?.extensionVersion || "0.1.0",
     redactedSecrets: redactSecrets,
     excludedStaticAssets: excludeStaticAssets,
     visitedUrls,
+    siteBreakdown: capturedSites,
     stats: {
       harEntries: har.log.entries.length,
       apiEntries,
@@ -384,17 +529,20 @@ export function buildTraceBundle(session, options = {}) {
       pages: accessibility.pages.length,
       forms: accessibility.forms.length,
       verifyHints: verifyHints.length,
+      sites: Math.max(1, siteList.length),
     },
   };
 
-  const stamp = sanitizeFilename((session?.startedAt || new Date().toISOString()).replace(/:/g, "_"));
-  const baseName = `${sanitizeFilename(site)}-${stamp}`;
+  const stamp = sanitizeFilename((workingSession?.startedAt || new Date().toISOString()).replace(/:/g, "_"));
+  const namePrefix = isMultiSiteBundle && siteList.length > 1 ? `multi-site-${siteList.length}sites` : sanitizeFilename(site);
+  const baseName = `${namePrefix}-${stamp}`;
 
   return {
     har,
     accessibility,
     interactions,
     metadata,
+    sites: capturedSites,
     filenames: {
       baseName,
       traceZip: `${baseName}.trace.zip`,
@@ -408,19 +556,42 @@ export function buildTraceBundle(session, options = {}) {
 }
 
 /**
- * Create a `.trace.zip` binary Uint8Array containing all four artifacts.
+ * Create a `.trace.zip` binary Uint8Array containing all four top-level artifacts.
+ * When a multi-site session spans >1 distinct site (and isn't scoped to a single `filterSite`),
+ * also includes per-site sub-bundles under `sites/<domain>/{recording.har,accessibility.json,interactions.json,metadata.json}`.
  */
 export async function buildTraceZip(session, options = {}) {
   const bundle = buildTraceBundle(session, options);
   const pretty = Boolean(options.prettyJson);
   const stringify = (obj) => (pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj));
 
-  const zipBytes = await createZipBytes([
+  const zipFiles = [
     { name: "recording.har", data: stringify(bundle.har) },
     { name: "accessibility.json", data: stringify(bundle.accessibility) },
     { name: "interactions.json", data: stringify(bundle.interactions) },
     { name: "metadata.json", data: stringify(bundle.metadata) },
-  ]);
+  ];
+
+  // Add per-site sub-bundles after top-level files so single-trace tools read top-level first
+  if (!options.filterSite && bundle.metadata.multiSite && Array.isArray(bundle.sites) && bundle.sites.length > 1) {
+    for (const sInfo of bundle.sites) {
+      const subBundle = buildTraceBundle(session, {
+        ...options,
+        filterSite: sInfo.site,
+        site: sInfo.site,
+        actionName: "",
+      });
+      const dir = `sites/${sanitizeFilename(sInfo.site)}`;
+      zipFiles.push(
+        { name: `${dir}/recording.har`, data: stringify(subBundle.har) },
+        { name: `${dir}/accessibility.json`, data: stringify(subBundle.accessibility) },
+        { name: `${dir}/interactions.json`, data: stringify(subBundle.interactions) },
+        { name: `${dir}/metadata.json`, data: stringify(subBundle.metadata) },
+      );
+    }
+  }
+
+  const zipBytes = await createZipBytes(zipFiles);
 
   return {
     zipBytes,
