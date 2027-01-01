@@ -15,6 +15,7 @@ import {
   callApi,
   downloadFile,
   getActiveTab,
+  getAllHttpTabs,
   getExtensionVersion,
   getTab,
   hasDebugger,
@@ -27,7 +28,6 @@ import {
   storageSet,
 } from "./lib/browser_api.js";
 import {
-  buildHarDocument,
   DEFAULT_MAX_BODY_BYTES,
   isHttpUrl,
   isLikelyApiEntry,
@@ -38,14 +38,15 @@ import {
 import {
   buildTraceBundle,
   buildTraceZip,
+  extractCapturedSites,
   extractHostname,
   sanitizeActionName,
 } from "./lib/flow_normalizer.js";
 
 const STORAGE_SESSION_KEY = "yaweb_session_v1";
 const STORAGE_SETTINGS_KEY = "yaweb_settings_v1";
-const MAX_STORED_REQUESTS = 600;
-const MAX_STORED_INTERACTIONS = 500;
+const MAX_STORED_REQUESTS = 1000;
+const MAX_STORED_INTERACTIONS = 800;
 
 const DEFAULT_SETTINGS = {
   serverUrl: "http://localhost:55915",
@@ -54,16 +55,31 @@ const DEFAULT_SETTINGS = {
   useCdpInChrome: true,
   showHud: true,
   compileAll: false,
+  multiSite: false,
 };
 
 let settings = { ...DEFAULT_SETTINGS };
 let session = null;
-let cdpAttachedTabId = null;
+const cdpAttachedTabIds = new Set();
 let saveTimer = null;
 
-// Ephemeral in-flight network maps (keyed by requestId)
+// Ephemeral in-flight network maps (keyed by `${tabId}:${requestId}` for CDP, requestId for webRequest)
 const pendingCdp = new Map();
 const pendingWebReq = new Map();
+
+function isTrackedTab(tabId) {
+  if (!session || tabId == null || tabId < 0) return false;
+  if (session.multiSite) return true;
+  return tabId === session.tabId;
+}
+
+function rememberTrackedTab(tabId) {
+  if (!session || tabId == null || tabId < 0) return;
+  if (!Array.isArray(session.trackedTabIds)) session.trackedTabIds = [];
+  if (!session.trackedTabIds.includes(tabId)) {
+    session.trackedTabIds.push(tabId);
+  }
+}
 
 // --- Persistence ---
 async function loadPersistedState() {
@@ -102,12 +118,13 @@ async function persistSessionNow() {
 
 function computeLiveStats(sess = session) {
   if (!sess) {
-    return { requests: 0, apiRequests: 0, interactions: 0, forms: 0, pages: 0, verifyHints: 0 };
+    return { requests: 0, apiRequests: 0, interactions: 0, forms: 0, pages: 0, verifyHints: 0, sites: 0 };
   }
   const reqs = Array.isArray(sess.requests) ? sess.requests : [];
   const apiRequests = reqs.filter((r) => isLikelyApiEntry(r)).length;
   const pages = Array.isArray(sess.pages) ? sess.pages : [];
   const forms = pages.reduce((acc, p) => acc + (Array.isArray(p.forms) ? p.forms.length : 0), 0);
+  const capturedSites = extractCapturedSites(sess);
   return {
     requests: reqs.length,
     apiRequests,
@@ -115,6 +132,7 @@ function computeLiveStats(sess = session) {
     forms,
     pages: pages.length,
     verifyHints: Array.isArray(sess.verifyHints) ? sess.verifyHints.length : 0,
+    sites: capturedSites.length,
   };
 }
 
@@ -124,7 +142,7 @@ async function syncBadge() {
     return;
   }
   if (session.status === "recording") {
-    await setBadge("REC", "#e67c99");
+    await setBadge(session.multiSite ? "ALL" : "REC", "#e67c99");
   } else if (session.status === "paused") {
     await setBadge("PAU", "#eab308");
   } else if (session.status === "stopped") {
@@ -135,15 +153,16 @@ async function syncBadge() {
   }
 }
 
-async function syncContentHud(tabId) {
-  if (!tabId) return;
-  const active = Boolean(session && (session.status === "recording" || session.status === "paused"));
+async function syncContentHud(tabId, forceInactive = false) {
+  if (tabId == null || tabId < 0) return;
+  const active = !forceInactive && Boolean(session && (session.status === "recording" || session.status === "paused") && isTrackedTab(tabId));
   const paused = Boolean(session && session.status === "paused");
   try {
     await sendTabMessage(tabId, {
       type: "YAWEB_SET_STATE",
       active,
       paused,
+      multiSite: Boolean(session?.multiSite),
       showHud: settings.showHud,
       startedAtMs: session?.startedAtMs || Date.now(),
       stats: computeLiveStats(),
@@ -153,9 +172,23 @@ async function syncContentHud(tabId) {
   }
 }
 
+async function syncAllTrackedHuds(tabIdsOverride = null, forceInactive = false) {
+  const ids = new Set();
+  if (Array.isArray(tabIdsOverride)) {
+    for (const id of tabIdsOverride) ids.add(id);
+  } else {
+    if (session?.tabId != null) ids.add(session.tabId);
+    if (Array.isArray(session?.trackedTabIds)) {
+      for (const id of session.trackedTabIds) ids.add(id);
+    }
+  }
+  await Promise.allSettled(Array.from(ids).map((id) => syncContentHud(id, forceInactive)));
+}
+
 // --- Script Injection (MAIN world page hook + Isolated content script) ---
 async function injectTabScripts(tabId) {
-  if (!tabId || !api?.scripting?.executeScript) return;
+  if (tabId == null || tabId < 0 || !api?.scripting?.executeScript) return;
+  rememberTrackedTab(tabId);
 
   // 1. Inject MAIN-world page_hook.js (works in Chrome 102+ and Firefox 128+)
   try {
@@ -197,6 +230,20 @@ async function injectTabScripts(tabId) {
   await syncContentHud(tabId);
 }
 
+async function activateMultiSiteAcrossOpenTabs() {
+  if (!session || !session.multiSite) return;
+  const openTabs = await getAllHttpTabs().catch(() => []);
+  await Promise.allSettled(
+    openTabs.map(async (tab) => {
+      rememberTrackedTab(tab.id);
+      if (tab.active && hasDebugger && settings.useCdpInChrome) {
+        await attachCdp(tab.id);
+      }
+      await injectTabScripts(tab.id);
+    }),
+  );
+}
+
 // --- Record Helpers ---
 function pushCapturedRequest(req) {
   if (!session || session.status !== "recording") return;
@@ -213,67 +260,81 @@ function pushCapturedRequest(req) {
     else session.requests.shift();
   }
 
+  const derivedSite = req.site || extractHostname(req.pageUrl || req.url);
   session.requests.push({
     id: req.id || `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    site: derivedSite,
     ...req,
   });
 
   scheduleSaveSession();
-  syncContentHud(session.tabId).catch(() => {});
+  const targetHudTab = req.tabId != null ? req.tabId : session.tabId;
+  syncContentHud(targetHudTab).catch(() => {});
 }
 
-function recordDomSnapshot(snapshot) {
+function recordDomSnapshot(snapshot, tabId = null) {
   if (!session || !snapshot || !snapshot.url) return;
   if (!Array.isArray(session.pages)) session.pages = [];
   session.endUrl = snapshot.url;
+  const enriched = {
+    ...snapshot,
+    site: snapshot.site || extractHostname(snapshot.url),
+    tabId: tabId ?? snapshot.tabId ?? session.tabId ?? null,
+  };
 
   // Replace latest page entry if same URL was captured very recently, keeping richer forms
-  const existingIdx = session.pages.findIndex((p) => p.url === snapshot.url);
+  const existingIdx = session.pages.findIndex((p) => p.url === enriched.url);
   if (existingIdx >= 0) {
     const prev = session.pages[existingIdx];
     session.pages[existingIdx] = {
       ...prev,
-      ...snapshot,
-      forms: snapshot.forms?.length >= (prev.forms?.length || 0) ? snapshot.forms : prev.forms,
+      ...enriched,
+      forms: enriched.forms?.length >= (prev.forms?.length || 0) ? enriched.forms : prev.forms,
     };
   } else {
-    session.pages.push(snapshot);
+    session.pages.push(enriched);
   }
   scheduleSaveSession();
-  syncContentHud(session.tabId).catch(() => {});
+  syncContentHud(enriched.tabId).catch(() => {});
 }
 
-// --- Chrome CDP Debugger Network Capture ---
+// --- Chrome CDP Debugger Network Capture (multi-tab capable) ---
 async function attachCdp(tabId) {
-  if (!hasDebugger || !settings.useCdpInChrome) return false;
-  if (cdpAttachedTabId === tabId) return true;
-  if (cdpAttachedTabId !== null) {
-    await detachCdp();
-  }
+  if (!hasDebugger || !settings.useCdpInChrome || tabId == null || tabId < 0) return false;
+  if (cdpAttachedTabIds.has(tabId)) return true;
   try {
     await callApi(api.debugger, "attach", { tabId }, "1.3");
     await callApi(api.debugger, "sendCommand", { tabId }, "Network.enable", {
       maxResourceBufferSize: 10 * 1024 * 1024,
       maxTotalBufferSize: 25 * 1024 * 1024,
     });
-    cdpAttachedTabId = tabId;
+    cdpAttachedTabIds.add(tabId);
     return true;
   } catch {
-    cdpAttachedTabId = null;
     return false;
   }
 }
 
-async function detachCdp() {
-  if (!hasDebugger || cdpAttachedTabId === null) return;
-  const tabId = cdpAttachedTabId;
-  cdpAttachedTabId = null;
-  pendingCdp.clear();
+async function detachCdpTab(tabId) {
+  if (!hasDebugger || tabId == null || !cdpAttachedTabIds.has(tabId)) return;
+  cdpAttachedTabIds.delete(tabId);
+  const prefix = `${tabId}:`;
+  for (const k of pendingCdp.keys()) {
+    if (k.startsWith(prefix)) pendingCdp.delete(k);
+  }
   try {
     await callApi(api.debugger, "detach", { tabId });
   } catch {
     // Already detached or tab closed
   }
+}
+
+async function detachAllCdp() {
+  if (!hasDebugger) return;
+  const tabIds = Array.from(cdpAttachedTabIds);
+  cdpAttachedTabIds.clear();
+  pendingCdp.clear();
+  await Promise.allSettled(tabIds.map((tabId) => callApi(api.debugger, "detach", { tabId })));
 }
 
 function cdpHeadersToList(headersObj) {
@@ -287,7 +348,8 @@ function cdpHeadersToList(headersObj) {
 if (hasDebugger && api.debugger.onEvent) {
   api.debugger.onEvent.addListener((source, method, params) => {
     if (!session || session.status !== "recording") return;
-    if (source.tabId !== session.tabId) return;
+    if (!isTrackedTab(source.tabId)) return;
+    const reqKey = `${source.tabId}:${params?.requestId || ""}`;
 
     if (method === "Network.requestWillBeSent") {
       const url = params?.request?.url || "";
@@ -307,8 +369,11 @@ if (hasDebugger && api.debugger.onEvent) {
         };
       }
 
-      pendingCdp.set(params.requestId, {
+      const pageUrl = params.documentURL || session.endUrl || session.startUrl;
+      pendingCdp.set(reqKey, {
         source: "cdp",
+        tabId: source.tabId,
+        site: extractHostname(pageUrl || url),
         method: String(params.request?.method || "GET").toUpperCase(),
         url,
         resourceType,
@@ -317,7 +382,7 @@ if (hasDebugger && api.debugger.onEvent) {
         startedAtMs: Math.round((params.wallTime || Date.now() / 1000) * 1000),
         startedDateTime: new Date(Math.round((params.wallTime || Date.now() / 1000) * 1000)).toISOString(),
         cdpTimestamp: params.timestamp || 0,
-        pageUrl: params.documentURL || session.endUrl || session.startUrl,
+        pageUrl,
         status: 0,
         statusText: "",
         responseHeaders: [],
@@ -326,12 +391,12 @@ if (hasDebugger && api.debugger.onEvent) {
         responseSize: 0,
       });
     } else if (method === "Network.requestWillBeSentExtraInfo") {
-      const rec = pendingCdp.get(params.requestId);
+      const rec = pendingCdp.get(reqKey);
       if (rec && params.headers) {
         rec.requestHeaders = cdpHeadersToList(params.headers);
       }
     } else if (method === "Network.responseReceived") {
-      const rec = pendingCdp.get(params.requestId);
+      const rec = pendingCdp.get(reqKey);
       if (!rec) return;
       const resp = params.response || {};
       rec.status = Number(resp.status || 0);
@@ -340,9 +405,9 @@ if (hasDebugger && api.debugger.onEvent) {
       rec.responseMimeType = String(resp.mimeType || "").split(";")[0].trim();
       rec.httpVersion = resp.protocol ? String(resp.protocol).toUpperCase() : "HTTP/1.1";
     } else if (method === "Network.loadingFinished") {
-      const rec = pendingCdp.get(params.requestId);
+      const rec = pendingCdp.get(reqKey);
       if (!rec) return;
-      pendingCdp.delete(params.requestId);
+      pendingCdp.delete(reqKey);
       rec.durationMs =
         rec.cdpTimestamp && params.timestamp
           ? Math.max(0, Math.round((params.timestamp - rec.cdpTimestamp) * 1000))
@@ -354,7 +419,7 @@ if (hasDebugger && api.debugger.onEvent) {
         rec.status !== 304 &&
         (isTextMime(rec.responseMimeType) || isLikelyApiEntry(rec));
 
-      if (shouldFetchBody && cdpAttachedTabId === source.tabId) {
+      if (shouldFetchBody && cdpAttachedTabIds.has(source.tabId)) {
         callApi(api.debugger, "sendCommand", { tabId: source.tabId }, "Network.getResponseBody", {
           requestId: params.requestId,
         })
@@ -380,9 +445,9 @@ if (hasDebugger && api.debugger.onEvent) {
         pushCapturedRequest(rec);
       }
     } else if (method === "Network.loadingFailed") {
-      const rec = pendingCdp.get(params.requestId);
+      const rec = pendingCdp.get(reqKey);
       if (!rec) return;
-      pendingCdp.delete(params.requestId);
+      pendingCdp.delete(reqKey);
       rec.durationMs = Math.max(0, Date.now() - rec.startedAtMs);
       rec.statusText = params.errorText || "Failed";
       pushCapturedRequest(rec);
@@ -390,10 +455,13 @@ if (hasDebugger && api.debugger.onEvent) {
   });
 
   api.debugger.onDetach?.addListener((source) => {
-    if (source.tabId === cdpAttachedTabId) {
-      cdpAttachedTabId = null;
-      pendingCdp.clear();
-      if (session && session.captureMode?.includes("cdp")) {
+    if (cdpAttachedTabIds.has(source.tabId)) {
+      cdpAttachedTabIds.delete(source.tabId);
+      const prefix = `${source.tabId}:`;
+      for (const k of pendingCdp.keys()) {
+        if (k.startsWith(prefix)) pendingCdp.delete(k);
+      }
+      if (cdpAttachedTabIds.size === 0 && session && session.captureMode?.includes("cdp")) {
         session.captureMode = "webRequest+pageHook";
         scheduleSaveSession();
       }
@@ -430,7 +498,7 @@ if (api?.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
       if (!session || session.status !== "recording") return;
-      if (details.tabId !== session.tabId) return;
+      if (!isTrackedTab(details.tabId)) return;
       if (!isHttpUrl(details.url)) return;
 
       const resourceType = String(details.type || "other").toLowerCase();
@@ -439,8 +507,11 @@ if (api?.webRequest) {
       }
 
       const startedAtMs = Math.round(details.timeStamp || Date.now());
+      const pageUrl = details.documentUrl || details.originUrl || session.endUrl || session.startUrl;
       const rec = {
         source: "webRequest",
+        tabId: details.tabId,
+        site: extractHostname(pageUrl || details.url),
         method: String(details.method || "GET").toUpperCase(),
         url: details.url,
         resourceType,
@@ -454,7 +525,7 @@ if (api?.webRequest) {
         responseSize: 0,
         startedAtMs,
         startedDateTime: new Date(startedAtMs).toISOString(),
-        pageUrl: details.documentUrl || details.originUrl || session.endUrl || session.startUrl,
+        pageUrl,
         bodyReady: !hasFilterResponseData,
         completed: false,
       };
@@ -598,7 +669,7 @@ if (api?.webRequest) {
     const rec = pendingWebReq.get(details.requestId);
     if (!rec) return;
     // Skip duplicate webRequest record when Chrome CDP is actively capturing the exact same tab
-    if (cdpAttachedTabId !== null && details.tabId === cdpAttachedTabId) {
+    if (cdpAttachedTabIds.has(details.tabId)) {
       pendingWebReq.delete(details.requestId);
       return;
     }
@@ -616,33 +687,67 @@ if (api?.webRequest) {
   }, filterSpec);
 }
 
-// --- Multi-Page Navigation Tracking ---
+// --- Multi-Page & Multi-Tab Navigation Tracking ---
 if (api?.webNavigation?.onCommitted) {
   api.webNavigation.onCommitted.addListener((details) => {
     if (!session || session.status !== "recording") return;
-    if (details.tabId !== session.tabId || details.frameId !== 0) return;
+    if (details.frameId !== 0 || !isTrackedTab(details.tabId)) return;
     if (!isHttpUrl(details.url)) return;
 
+    rememberTrackedTab(details.tabId);
     session.endUrl = details.url;
     session.interactions.push({
       id: `nav_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       action: "goto",
       url: details.url,
       pageUrl: details.url,
+      site: extractHostname(details.url),
+      tabId: details.tabId,
       timestamp: Date.now(),
       isoTime: new Date().toISOString(),
     });
     scheduleSaveSession();
+    if (session.multiSite && hasDebugger && settings.useCdpInChrome) {
+      attachCdp(details.tabId).catch(() => {});
+    }
     injectTabScripts(details.tabId).catch(() => {});
+  });
+}
+
+if (api?.tabs?.onActivated) {
+  api.tabs.onActivated.addListener(({ tabId }) => {
+    if (!session || session.status !== "recording" || !session.multiSite) return;
+    getTab(tabId)
+      .then(async (tab) => {
+        if (!tab || !isHttpUrl(tab.url || "")) return;
+        rememberTrackedTab(tabId);
+        session.endUrl = tab.url;
+        if (hasDebugger && settings.useCdpInChrome) {
+          await attachCdp(tabId);
+        }
+        await injectTabScripts(tabId);
+        try {
+          const snapResp = await sendTabMessage(tabId, { type: "YAWEB_CAPTURE_SNAPSHOT" });
+          if (snapResp?.snapshot) {
+            recordDomSnapshot(snapResp.snapshot, tabId);
+          }
+        } catch {
+          // Content script will push its snapshot when ready
+        }
+      })
+      .catch(() => {});
   });
 }
 
 if (api?.tabs?.onUpdated) {
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!session || session.status !== "recording") return;
-    if (tabId !== session.tabId) return;
+    if (!isTrackedTab(tabId)) return;
     if (changeInfo.status === "complete" && isHttpUrl(tab?.url)) {
       session.endUrl = tab.url;
+      if (session.multiSite && hasDebugger && settings.useCdpInChrome) {
+        attachCdp(tabId).catch(() => {});
+      }
       injectTabScripts(tabId).catch(() => {});
     }
   });
@@ -650,7 +755,12 @@ if (api?.tabs?.onUpdated) {
 
 if (api?.tabs?.onRemoved) {
   api.tabs.onRemoved.addListener((tabId) => {
-    if (session && session.tabId === tabId && (session.status === "recording" || session.status === "paused")) {
+    detachCdpTab(tabId).catch(() => {});
+    if (!session) return;
+    if (Array.isArray(session.trackedTabIds)) {
+      session.trackedTabIds = session.trackedTabIds.filter((id) => id !== tabId);
+    }
+    if (!session.multiSite && session.tabId === tabId && (session.status === "recording" || session.status === "paused")) {
       stopRecording(false).catch(() => {});
     }
   });
@@ -659,24 +769,33 @@ if (api?.tabs?.onRemoved) {
 // --- Session Lifecycle ---
 async function startRecording(options = {}) {
   const tab = options.tabId ? await getTab(options.tabId) : await getActiveTab();
+  const multiSite = Boolean(options.multiSite ?? settings.multiSite);
+
   if (!tab || !tab.id) {
     throw new Error("No active tab found to record.");
   }
-  if (!isHttpUrl(tab.url || "")) {
+  if (!multiSite && !isHttpUrl(tab.url || "")) {
     throw new Error("Switch to an http:// or https:// website tab before recording.");
   }
 
-  // Detach any prior debugger session
-  await detachCdp();
+  // Persist preference if explicitly passed
+  if (typeof options.multiSite === "boolean") {
+    settings.multiSite = options.multiSite;
+  }
+
+  // Detach any prior debugger sessions
+  await detachAllCdp();
   pendingWebReq.clear();
 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const site = (options.site || extractHostname(tab.url)).trim().toLowerCase();
+  const hasHttpActive = isHttpUrl(tab.url || "");
+  const initialUrl = hasHttpActive ? tab.url : "";
+  const site = (options.site || (initialUrl ? extractHostname(initialUrl) : "") || "multi-site").trim().toLowerCase();
   const actionName = sanitizeActionName(options.actionName || "");
 
   let cdpActive = false;
-  if (hasDebugger && settings.useCdpInChrome) {
+  if (hasHttpActive && hasDebugger && settings.useCdpInChrome) {
     cdpActive = await attachCdp(tab.id);
   }
 
@@ -689,12 +808,14 @@ async function startRecording(options = {}) {
   session = {
     id: `sess_${nowMs}`,
     status: "recording",
+    multiSite,
     tabId: tab.id,
+    trackedTabIds: hasHttpActive ? [tab.id] : [],
     site,
     actionName,
-    startUrl: tab.url,
-    endUrl: tab.url,
-    startTitle: tab.title || "",
+    startUrl: initialUrl,
+    endUrl: initialUrl,
+    startTitle: hasHttpActive ? tab.title || "" : "",
     startedAt: nowIso,
     startedAtMs: nowMs,
     endedAt: null,
@@ -702,35 +823,83 @@ async function startRecording(options = {}) {
     captureMode,
     extensionVersion: getExtensionVersion(),
     requests: [],
-    interactions: [
-      {
-        id: `nav_start_${nowMs}`,
-        action: "goto",
-        url: tab.url,
-        pageUrl: tab.url,
-        pageTitle: tab.title || "",
-        timestamp: nowMs,
-        isoTime: nowIso,
-      },
-    ],
+    interactions: hasHttpActive
+      ? [
+          {
+            id: `nav_start_${nowMs}`,
+            action: "goto",
+            url: initialUrl,
+            pageUrl: initialUrl,
+            site: extractHostname(initialUrl),
+            tabId: tab.id,
+            pageTitle: tab.title || "",
+            timestamp: nowMs,
+            isoTime: nowIso,
+          },
+        ]
+      : [],
     pages: [],
     verifyHints: [],
   };
 
   await persistSessionNow();
   await syncBadge();
-  await injectTabScripts(tab.id);
 
-  // Request an immediate DOM snapshot from the newly injected content script
-  try {
-    const snapResp = await sendTabMessage(tab.id, { type: "YAWEB_CAPTURE_SNAPSHOT" });
-    if (snapResp?.snapshot) {
-      recordDomSnapshot(snapResp.snapshot);
-    }
-  } catch {
-    // Content script will push its snapshot on ready
+  if (multiSite) {
+    await activateMultiSiteAcrossOpenTabs();
+  } else if (hasHttpActive) {
+    await injectTabScripts(tab.id);
   }
 
+  // Request an immediate DOM snapshot from the active tab if it's an http(s) page
+  if (hasHttpActive) {
+    try {
+      const snapResp = await sendTabMessage(tab.id, { type: "YAWEB_CAPTURE_SNAPSHOT" });
+      if (snapResp?.snapshot) {
+        recordDomSnapshot(snapResp.snapshot, tab.id);
+      }
+    } catch {
+      // Content script will push its snapshot on ready
+    }
+  }
+
+  return getPublicState();
+}
+
+async function setMultiSiteLive(enabled) {
+  const next = Boolean(enabled);
+  settings.multiSite = next;
+
+  if (session && (session.status === "recording" || session.status === "paused")) {
+    const prevTracked = Array.isArray(session.trackedTabIds) ? [...session.trackedTabIds] : [];
+    session.multiSite = next;
+
+    if (next) {
+      await activateMultiSiteAcrossOpenTabs();
+    } else {
+      // Switch back to single-tab mode locked to the active http(s) tab (or original tab)
+      const activeTab = await getActiveTab().catch(() => null);
+      if (activeTab?.id != null && isHttpUrl(activeTab.url || "")) {
+        session.tabId = activeTab.id;
+      }
+      for (const tid of Array.from(cdpAttachedTabIds)) {
+        if (tid !== session.tabId) {
+          await detachCdpTab(tid);
+        }
+      }
+      // Unmount HUD on tabs no longer tracked
+      for (const tid of prevTracked) {
+        if (tid !== session.tabId) {
+          await syncContentHud(tid, true);
+        }
+      }
+      session.trackedTabIds = session.tabId != null ? [session.tabId] : [];
+    }
+    await syncAllTrackedHuds();
+  }
+
+  await persistSessionNow();
+  await syncBadge();
   return getPublicState();
 }
 
@@ -739,7 +908,7 @@ async function pauseRecording() {
   session.status = "paused";
   await persistSessionNow();
   await syncBadge();
-  await syncContentHud(session.tabId);
+  await syncAllTrackedHuds();
   return getPublicState();
 }
 
@@ -748,35 +917,38 @@ async function resumeRecording() {
   session.status = "recording";
   await persistSessionNow();
   await syncBadge();
-  await syncContentHud(session.tabId);
+  await syncAllTrackedHuds();
   return getPublicState();
 }
 
 async function stopRecording(openReview = false) {
   if (!session) return getPublicState();
-  const tabId = session.tabId;
+  const prevTracked = Array.from(new Set([session.tabId, ...(session.trackedTabIds || [])].filter((id) => id != null)));
 
-  // Capture one final DOM snapshot before stopping
-  if (tabId) {
+  // Capture a final DOM snapshot from the active tab (and primary tab if different)
+  const activeTab = await getActiveTab().catch(() => null);
+  const snapTargets = new Set();
+  if (activeTab?.id != null && isTrackedTab(activeTab.id)) snapTargets.add(activeTab.id);
+  if (session.tabId != null) snapTargets.add(session.tabId);
+
+  for (const tid of snapTargets) {
     try {
-      const snapResp = await sendTabMessage(tabId, { type: "YAWEB_CAPTURE_SNAPSHOT" });
+      const snapResp = await sendTabMessage(tid, { type: "YAWEB_CAPTURE_SNAPSHOT" });
       if (snapResp?.snapshot) {
-        recordDomSnapshot(snapResp.snapshot);
+        recordDomSnapshot(snapResp.snapshot, tid);
       }
     } catch {
-      // ignore if tab closed or navigated
+      // ignore if tab closed or restricted
     }
   }
 
   session.status = "stopped";
   session.endedAt = new Date().toISOString();
-  await detachCdp();
+  await detachAllCdp();
   pendingWebReq.clear();
   await persistSessionNow();
   await syncBadge();
-  if (tabId) {
-    await syncContentHud(tabId);
-  }
+  await syncAllTrackedHuds(prevTracked, true);
 
   if (openReview) {
     await openExtensionPage("review.html");
@@ -785,19 +957,18 @@ async function stopRecording(openReview = false) {
 }
 
 async function clearSession() {
-  const prevTabId = session?.tabId;
-  await detachCdp();
+  const prevTracked = Array.from(new Set([session?.tabId, ...(session?.trackedTabIds || [])].filter((id) => id != null)));
+  await detachAllCdp();
   pendingWebReq.clear();
   session = null;
   await persistSessionNow();
   await syncBadge();
-  if (prevTabId) {
-    await syncContentHud(prevTabId);
-  }
+  await syncAllTrackedHuds(prevTracked, true);
   return getPublicState();
 }
 
 function getPublicState() {
+  const capturedSites = session ? extractCapturedSites(session) : [];
   return {
     browser: browserKind,
     hasDebugger,
@@ -807,8 +978,10 @@ function getPublicState() {
       ? {
           id: session.id,
           status: session.status,
+          multiSite: Boolean(session.multiSite),
           tabId: session.tabId,
           site: session.site,
+          sites: capturedSites,
           actionName: session.actionName,
           startUrl: session.startUrl,
           endUrl: session.endUrl,
@@ -821,7 +994,7 @@ function getPublicState() {
   };
 }
 
-// --- Direct Server Compilation ---
+// --- Direct Server Compilation (single-site or multi-site batch) ---
 async function checkYawebServer(serverUrl) {
   const base = String(serverUrl || settings.serverUrl || DEFAULT_SETTINGS.serverUrl).replace(/\/+$/, "");
   const res = await fetch(`${base}/health`, { method: "GET" });
@@ -831,29 +1004,11 @@ async function checkYawebServer(serverUrl) {
   return await res.json();
 }
 
-async function compileSessionToServer(options = {}) {
-  if (!session) throw new Error("No recorded session available to compile.");
-  const base = String(options.serverUrl || settings.serverUrl || DEFAULT_SETTINGS.serverUrl).replace(/\/+$/, "");
-  const selectedIds = Array.isArray(options.selectedRequestIds)
-    ? new Set(options.selectedRequestIds)
-    : null;
-  const excludedStepIds = Array.isArray(options.excludedInteractionIds)
-    ? new Set(options.excludedInteractionIds)
-    : null;
-
-  const bundle = buildTraceBundle(session, {
-    site: options.site ?? session.site,
-    actionName: options.actionName ?? session.actionName,
-    redactSecrets: options.redactSecrets ?? settings.redactSecrets,
-    excludeStaticAssets: options.excludeStaticAssets ?? settings.excludeStaticAssets,
-    selectedRequestIds: selectedIds,
-    excludedInteractionIds: excludedStepIds,
-  });
-
+async function compileSingleBundleToServer(base, bundle, compileAll) {
   const payload = {
     site: bundle.metadata.site,
     actionName: bundle.metadata.actionName || "",
-    compileAll: Boolean(options.compileAll ?? settings.compileAll),
+    compileAll: Boolean(compileAll),
     har: bundle.har,
     accessibility: bundle.accessibility,
     interactions: bundle.interactions,
@@ -870,6 +1025,85 @@ async function compileSessionToServer(options = {}) {
     throw new Error(data.message || data.error || `Server responded with HTTP ${res.status}`);
   }
   return data;
+}
+
+async function compileSessionToServer(options = {}) {
+  if (!session) throw new Error("No recorded session available to compile.");
+  const base = String(options.serverUrl || settings.serverUrl || DEFAULT_SETTINGS.serverUrl).replace(/\/+$/, "");
+  const selectedIds = Array.isArray(options.selectedRequestIds) ? new Set(options.selectedRequestIds) : null;
+  const excludedStepIds = Array.isArray(options.excludedInteractionIds)
+    ? new Set(options.excludedInteractionIds)
+    : null;
+  const filterSite = String(options.filterSite || "").trim().toLowerCase();
+  const compileAll = Boolean(options.compileAll ?? settings.compileAll);
+  const baseOpts = {
+    redactSecrets: options.redactSecrets ?? settings.redactSecrets,
+    excludeStaticAssets: options.excludeStaticAssets ?? settings.excludeStaticAssets,
+    selectedRequestIds: selectedIds,
+    excludedInteractionIds: excludedStepIds,
+  };
+
+  // Multi-site batch compile: compile each captured site separately into yaweb
+  const allSites = extractCapturedSites(session);
+  const shouldBatchMultiSite =
+    !filterSite && (Boolean(options.compileAllSites) || (Boolean(session.multiSite) && allSites.length > 1));
+
+  if (shouldBatchMultiSite && allSites.length > 1) {
+    const compiledSites = [];
+    const allManifests = [];
+    const allRoutes = [];
+    const errors = [];
+
+    for (const siteInfo of allSites) {
+      const subBundle = buildTraceBundle(session, {
+        ...baseOpts,
+        filterSite: siteInfo.site,
+        site: siteInfo.site,
+        actionName: "",
+      });
+      if (subBundle.har.log.entries.length === 0 && subBundle.interactions.browserPlan.steps.length === 0) {
+        continue;
+      }
+      try {
+        const res = await compileSingleBundleToServer(base, subBundle, compileAll);
+        compiledSites.push(res.site || siteInfo.site);
+        for (const m of res.manifests || []) {
+          allManifests.push({ ...m, site: res.site || siteInfo.site });
+        }
+        for (const r of res.routeTemplates || []) {
+          allRoutes.push(r);
+        }
+      } catch (err) {
+        errors.push({ site: siteInfo.site, error: err?.message || String(err) });
+      }
+    }
+
+    if (allManifests.length === 0 && errors.length > 0) {
+      throw new Error(errors.map((e) => `${e.site}: ${e.error}`).join("; "));
+    }
+
+    return {
+      multiSite: true,
+      site: compiledSites.join(", "),
+      sites: compiledSites,
+      routeTemplates: allRoutes,
+      manifests: allManifests,
+      errors,
+    };
+  }
+
+  const bundle = buildTraceBundle(session, {
+    ...baseOpts,
+    filterSite,
+    site: filterSite || options.site || session.site,
+    actionName: options.actionName ?? session.actionName,
+  });
+
+  const data = await compileSingleBundleToServer(base, bundle, compileAll);
+  return {
+    ...data,
+    manifests: (data.manifests || []).map((m) => ({ ...m, site: data.site || bundle.metadata.site })),
+  };
 }
 
 // --- Runtime Message Router ---
@@ -889,13 +1123,21 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           fullSession: session,
         };
 
-      case "YAWEB_UPDATE_SETTINGS":
-        settings = { ...settings, ...(msg.settings || {}) };
-        await persistSessionNow();
-        if (session?.tabId) {
-          await syncContentHud(session.tabId);
+      case "YAWEB_UPDATE_SETTINGS": {
+        const incoming = msg.settings || {};
+        const multiSiteChanged =
+          typeof incoming.multiSite === "boolean" && incoming.multiSite !== settings.multiSite;
+        settings = { ...settings, ...incoming };
+        if (multiSiteChanged) {
+          return await setMultiSiteLive(settings.multiSite);
         }
+        await persistSessionNow();
+        await syncAllTrackedHuds();
         return getPublicState();
+      }
+
+      case "YAWEB_SET_MULTI_SITE":
+        return await setMultiSiteLive(Boolean(msg.enabled));
 
       case "YAWEB_UPDATE_SESSION_META":
         if (session) {
@@ -925,18 +1167,32 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await openExtensionPage("review.html");
         return { ok: true };
 
-      case "YAWEB_TOGGLE_VERIFY_PICKER":
-        if (session?.tabId) {
-          await sendTabMessage(session.tabId, { type: "YAWEB_TOGGLE_VERIFY_PICKER", enabled: msg.enabled });
+      case "YAWEB_TOGGLE_VERIFY_PICKER": {
+        let targetTabId = session?.tabId;
+        if (session?.multiSite) {
+          const activeTab = await getActiveTab().catch(() => null);
+          if (activeTab?.id != null && isHttpUrl(activeTab.url || "")) {
+            targetTabId = activeTab.id;
+          }
+        }
+        if (targetTabId != null) {
+          await sendTabMessage(targetTabId, { type: "YAWEB_TOGGLE_VERIFY_PICKER", enabled: msg.enabled });
         }
         return { ok: true };
+      }
 
       case "YAWEB_CONTENT_READY": {
         const senderTabId = sender?.tab?.id;
-        if (session && senderTabId === session.tabId && (session.status === "recording" || session.status === "paused")) {
+        if (
+          session &&
+          isTrackedTab(senderTabId) &&
+          (session.status === "recording" || session.status === "paused")
+        ) {
+          rememberTrackedTab(senderTabId);
           return {
             active: true,
             paused: session.status === "paused",
+            multiSite: Boolean(session.multiSite),
             showHud: settings.showHud,
             startedAtMs: session.startedAtMs,
             stats: computeLiveStats(),
@@ -947,45 +1203,61 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case "YAWEB_INTERACTION": {
         const senderTabId = sender?.tab?.id;
-        if (session && session.status === "recording" && senderTabId === session.tabId && msg.interaction) {
+        if (session && session.status === "recording" && isTrackedTab(senderTabId) && msg.interaction) {
+          rememberTrackedTab(senderTabId);
           if (!Array.isArray(session.interactions)) session.interactions = [];
           if (session.interactions.length < MAX_STORED_INTERACTIONS) {
-            session.interactions.push(msg.interaction);
+            session.interactions.push({
+              ...msg.interaction,
+              tabId: senderTabId,
+              site: msg.interaction.site || extractHostname(msg.interaction.pageUrl || msg.interaction.url || ""),
+            });
           }
           if (msg.interaction.pageUrl) session.endUrl = msg.interaction.pageUrl;
           scheduleSaveSession();
-          syncContentHud(session.tabId).catch(() => {});
+          syncContentHud(senderTabId).catch(() => {});
         }
         return { ok: true };
       }
 
       case "YAWEB_DOM_SNAPSHOT": {
         const senderTabId = sender?.tab?.id;
-        if (session && senderTabId === session.tabId && msg.snapshot) {
-          recordDomSnapshot(msg.snapshot);
+        if (session && isTrackedTab(senderTabId) && msg.snapshot) {
+          rememberTrackedTab(senderTabId);
+          recordDomSnapshot(msg.snapshot, senderTabId);
         }
         return { ok: true };
       }
 
       case "YAWEB_PAGE_NETWORK": {
         const senderTabId = sender?.tab?.id;
-        if (session && session.status === "recording" && senderTabId === session.tabId && msg.entry) {
-          pushCapturedRequest(msg.entry);
+        if (session && session.status === "recording" && isTrackedTab(senderTabId) && msg.entry) {
+          rememberTrackedTab(senderTabId);
+          pushCapturedRequest({
+            ...msg.entry,
+            tabId: senderTabId,
+            site: msg.entry.site || extractHostname(msg.entry.pageUrl || msg.entry.url || ""),
+          });
         }
         return { ok: true };
       }
 
       case "YAWEB_ADD_VERIFY_HINT": {
         const senderTabId = sender?.tab?.id;
-        if (session && senderTabId === session.tabId && msg.hint) {
+        if (session && isTrackedTab(senderTabId) && msg.hint) {
           if (!Array.isArray(session.verifyHints)) session.verifyHints = [];
+          const hint = {
+            ...msg.hint,
+            tabId: senderTabId,
+            site: msg.hint.site || extractHostname(msg.hint.pageUrl || ""),
+          };
           const exists = session.verifyHints.some(
-            (h) => h.kind === msg.hint.kind && h.selector === msg.hint.selector,
+            (h) => h.kind === hint.kind && h.selector === hint.selector && h.site === hint.site,
           );
           if (!exists) {
-            session.verifyHints.push(msg.hint);
+            session.verifyHints.push(hint);
             await persistSessionNow();
-            syncContentHud(session.tabId).catch(() => {});
+            syncContentHud(senderTabId).catch(() => {});
           }
         }
         return { ok: true };
@@ -995,6 +1267,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!session) throw new Error("No recorded session to export.");
         const opts = msg.options || {};
         const { zipBytes, filename } = await buildTraceZip(session, {
+          filterSite: opts.filterSite || "",
           site: opts.site ?? session.site,
           actionName: opts.actionName ?? session.actionName,
           redactSecrets: opts.redactSecrets ?? settings.redactSecrets,
@@ -1011,6 +1284,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!session) throw new Error("No recorded session to export.");
         const opts = msg.options || {};
         const bundle = buildTraceBundle(session, {
+          filterSite: opts.filterSite || "",
           site: opts.site ?? session.site,
           actionName: opts.actionName ?? session.actionName,
           redactSecrets: opts.redactSecrets ?? settings.redactSecrets,

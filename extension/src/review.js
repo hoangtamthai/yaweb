@@ -9,6 +9,7 @@ import {
 import {
   buildTraceBundle,
   buildTraceZip,
+  extractCapturedSites,
   extractHostname,
   sanitizeActionName,
 } from "./lib/flow_normalizer.js";
@@ -16,6 +17,8 @@ import {
 const els = {
   emptyState: document.getElementById("emptyState"),
   workspace: document.getElementById("workspace"),
+  siteScopeBar: document.getElementById("siteScopeBar"),
+  siteScopeChips: document.getElementById("siteScopeChips"),
   siteInput: document.getElementById("siteInput"),
   actionInput: document.getElementById("actionInput"),
   serverUrlInput: document.getElementById("serverUrlInput"),
@@ -37,7 +40,7 @@ const els = {
   sSteps: document.getElementById("sSteps"),
   sForms: document.getElementById("sForms"),
   sPages: document.getElementById("sPages"),
-  sVerify: document.getElementById("sVerify"),
+  sSites: document.getElementById("sSites"),
   netFilterInput: document.getElementById("netFilterInput"),
   netApiOnly: document.getElementById("netApiOnly"),
   netSameSite: document.getElementById("netSameSite"),
@@ -64,6 +67,8 @@ const els = {
 };
 
 let fullSession = null;
+let capturedSites = [];
+let activeSiteFilter = ""; // "" = All Sites
 let mergedRequests = [];
 let selectedRequestIds = new Set();
 let excludedInteractionIds = new Set();
@@ -82,9 +87,14 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function isMultiSiteAllMode() {
+  return !activeSiteFilter && capturedSites.length > 1;
+}
+
 function getBuildOptions() {
   return {
-    site: els.siteInput.value.trim() || fullSession?.site || "",
+    filterSite: activeSiteFilter,
+    site: activeSiteFilter || els.siteInput.value.trim() || fullSession?.site || "",
     actionName: sanitizeActionName(els.actionInput.value.trim()),
     redactSecrets: els.optRedact.checked,
     excludeStaticAssets: els.optStatic.checked,
@@ -105,20 +115,42 @@ function getFilteredRequests() {
   const apiOnly = els.netApiOnly.checked;
   const sameSite = els.netSameSite.checked;
   const excludeStatic = els.optStatic.checked;
-  const site = els.siteInput.value.trim().toLowerCase();
+  const site = (activeSiteFilter || els.siteInput.value.trim()).toLowerCase();
 
   return mergedRequests.filter((r) => {
     if (excludeStatic && (isStaticAssetUrl(r.url) || isStaticResourceType(r.resourceType))) {
       return false;
     }
+    const reqSite = String(r.site || extractHostname(r.pageUrl || r.url)).toLowerCase();
+    const reqHost = extractHostname(r.url);
+    if (activeSiteFilter && !hostMatchesSite(reqSite, activeSiteFilter) && !hostMatchesSite(reqHost, activeSiteFilter)) {
+      return false;
+    }
     if (apiOnly && !isLikelyApiEntry(r)) return false;
-    if (sameSite && site && !hostMatchesSite(extractHostname(r.url), site)) return false;
+    if (sameSite && site && !hostMatchesSite(reqHost, site)) return false;
     if (q) {
-      const hay = `${r.method} ${r.status} ${r.url} ${r.responseMimeType || ""} ${r.source || ""}`.toLowerCase();
+      const hay = `${r.method} ${r.status} ${reqSite} ${r.url} ${r.responseMimeType || ""} ${r.source || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
+}
+
+function renderSiteScopeBar() {
+  capturedSites = extractCapturedSites(fullSession);
+  const showBar = capturedSites.length > 1 || Boolean(fullSession?.multiSite);
+  els.siteScopeBar.classList.toggle("hidden", !showBar);
+  if (!showBar) return;
+
+  const totalReqs = mergedRequests.length;
+  const allBtn = `<button type="button" class="scope-chip ${activeSiteFilter === "" ? "active" : ""}" data-site="">All Sites (${capturedSites.length}) · ${totalReqs} req</button>`;
+  const siteBtns = capturedSites
+    .map(
+      (s) =>
+        `<button type="button" class="scope-chip ${activeSiteFilter === s.site ? "active" : ""}" data-site="${escapeHtml(s.site)}">${escapeHtml(s.site)} · ${s.requests}r / ${s.interactions}s</button>`,
+    )
+    .join("");
+  els.siteScopeChips.innerHTML = allBtn + siteBtns;
 }
 
 function formatLocator(loc) {
@@ -140,12 +172,26 @@ function renderStatsAndCli() {
   els.sSteps.textContent = String(bundle.stats.interactions);
   els.sForms.textContent = String(bundle.stats.forms);
   els.sPages.textContent = String(bundle.stats.pages);
-  els.sVerify.textContent = String(bundle.stats.verifyHints);
+  els.sSites.textContent = String(bundle.stats.sites || 1);
+
+  const multiAll = isMultiSiteAllMode();
+  els.btnDownloadZip.textContent = multiAll
+    ? `⬇ Save Multi-Site .trace.zip (${capturedSites.length})`
+    : activeSiteFilter
+      ? `⬇ Save ${activeSiteFilter} .trace.zip`
+      : "⬇ Save .trace.zip";
+  els.btnCompile.textContent = multiAll
+    ? `⚡ Compile All ${capturedSites.length} Sites`
+    : activeSiteFilter
+      ? `⚡ Compile ${activeSiteFilter}`
+      : "⚡ Compile to yaweb Server";
 
   const siteArg = bundle.metadata.site ? ` --site ${bundle.metadata.site}` : "";
   const actArg = bundle.metadata.actionName ? ` --action ${bundle.metadata.actionName}` : "";
   const allArg = els.optCompileAll.checked ? " --all" : "";
-  els.cliSnippet.textContent = `./bin/yaweb-cli compile ${bundle.filenames.traceZip}${siteArg}${actArg}${allArg}`;
+  els.cliSnippet.textContent = multiAll
+    ? `./bin/yaweb-cli compile ${bundle.filenames.traceZip} --all   # contains combined HAR + sites/<domain>/ sub-bundles`
+    : `./bin/yaweb-cli compile ${bundle.filenames.traceZip}${siteArg}${actArg}${allArg}`;
 
   els.browserPlanPreview.textContent = JSON.stringify(bundle.interactions.browserPlan, null, 2);
 }
@@ -153,7 +199,7 @@ function renderStatsAndCli() {
 function renderNetworkTable() {
   const visible = getFilteredRequests();
   if (visible.length === 0) {
-    els.networkTbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--fg2);padding:20px;">No captured requests match the current filter.</td></tr>`;
+    els.networkTbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--fg2);padding:20px;">No captured requests match the current filter.</td></tr>`;
     return;
   }
 
@@ -166,10 +212,12 @@ function renderNetworkTable() {
       const status = Number(r.status || 0);
       const statusCls = status >= 400 ? "status-err" : status >= 300 ? "status-warn" : "status-ok";
       const rowCls = r.id === activeDetailReqId ? "selected-row" : "";
+      const reqSite = r.site || extractHostname(r.pageUrl || r.url);
       return `<tr data-id="${escapeHtml(r.id)}" class="${rowCls}">
         <td><input type="checkbox" class="req-check" data-id="${escapeHtml(r.id)}" ${checked} /></td>
         <td><span class="method-pill ${methodCls}">${escapeHtml(r.method)}</span></td>
         <td class="mono ${statusCls}">${status || "—"}</td>
+        <td class="mono" style="color:#7dd3fc;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(reqSite)}">${escapeHtml(reqSite)}</td>
         <td class="mono url-cell" title="${escapeHtml(r.url)}">${escapeHtml(r.url)}</td>
         <td class="mono" style="color:var(--fg2);">${escapeHtml(r.responseMimeType || r.resourceType || "—")}</td>
         <td class="mono">${Math.round(Number(r.durationMs || 0))}ms</td>
@@ -226,6 +274,7 @@ function renderSteps() {
           <div class="step-head">
             <span class="mono" style="color:var(--fg2);font-size:11px;">#${idx + 1}</span>
             <span class="step-tag">${escapeHtml(st.action)}</span>
+            ${st.site && (capturedSites.length > 1 || fullSession?.multiSite) ? `<span class="site-tag">${escapeHtml(st.site)}</span>` : ""}
             <span class="loc-pill">${escapeHtml(formatLocator(st.locator))}</span>
           </div>
           <div class="step-val">${escapeHtml(summary)}</div>
@@ -278,17 +327,26 @@ function renderDom() {
 }
 
 function renderVerifyHints() {
-  const hints = Array.isArray(fullSession?.verifyHints) ? fullSession.verifyHints : [];
-  if (hints.length === 0) {
-    els.verifyList.innerHTML = `<p class="sub">No custom DOM/URL verify hints yet. Add one above or use the <b>Verify</b> picker on the recording HUD.</p>`;
+  const rawHints = Array.isArray(fullSession?.verifyHints) ? fullSession.verifyHints : [];
+  const visible = rawHints
+    .map((h, idx) => ({ h, idx }))
+    .filter(({ h }) => {
+      if (!activeSiteFilter) return true;
+      const hintSite = String(h.site || extractHostname(h.pageUrl || "")).toLowerCase();
+      return !hintSite || hostMatchesSite(hintSite, activeSiteFilter);
+    });
+
+  if (visible.length === 0) {
+    els.verifyList.innerHTML = `<p class="sub">No custom DOM/URL verify hints for this scope yet. Add one above or use the <b>Verify</b> picker on the recording HUD.</p>`;
     return;
   }
 
-  els.verifyList.innerHTML = hints
+  els.verifyList.innerHTML = visible
     .map(
-      (h, idx) => `<div class="verify-item">
+      ({ h, idx }) => `<div class="verify-item">
         <div>
           <span class="step-tag">${escapeHtml(h.kind)}</span>
+          ${h.site && (capturedSites.length > 1 || fullSession?.multiSite) ? `<span class="site-tag" style="margin-left:6px;">${escapeHtml(h.site)}</span>` : ""}
           <span class="mono" style="margin-left:8px;">${escapeHtml(h.selector || h.pattern || "")}</span>
           ${h.sampleText ? `<div class="sub" style="margin:4px 0 0;">Sample text: ${escapeHtml(h.sampleText)}</div>` : ""}
         </div>
@@ -299,6 +357,7 @@ function renderVerifyHints() {
 }
 
 function renderAll() {
+  renderSiteScopeBar();
   renderStatsAndCli();
   renderNetworkTable();
   renderSteps();
@@ -336,6 +395,15 @@ function switchTab(tabName) {
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+// Site scope chip selection (multi-site mode)
+els.siteScopeChips.addEventListener("click", (e) => {
+  const btn = e.target.closest(".scope-chip");
+  if (!btn) return;
+  activeSiteFilter = btn.dataset.site || "";
+  els.siteInput.value = activeSiteFilter || fullSession?.site || "";
+  renderAll();
 });
 
 // Network selection & detail events
@@ -397,10 +465,11 @@ els.btnAddVerify.addEventListener("click", async () => {
   const val = els.verifyValue.value.trim();
   if (!val) return;
   if (!Array.isArray(fullSession.verifyHints)) fullSession.verifyHints = [];
+  const targetSite = activeSiteFilter || els.siteInput.value.trim().toLowerCase() || fullSession.site || "";
   fullSession.verifyHints.push(
     kind === "dom_selector_visible"
-      ? { kind, selector: val, pageUrl: fullSession.endUrl || fullSession.startUrl }
-      : { kind, pattern: val },
+      ? { kind, selector: val, site: targetSite, pageUrl: fullSession.endUrl || fullSession.startUrl }
+      : { kind, pattern: val, site: targetSite },
   );
   els.verifyValue.value = "";
   await sendRuntimeMessage({ type: "YAWEB_UPDATE_SESSION_META", verifyHints: fullSession.verifyHints });
@@ -498,11 +567,13 @@ els.btnCompile.addEventListener("click", async () => {
     const resp = await sendRuntimeMessage({
       type: "YAWEB_COMPILE_TO_SERVER",
       options: {
+        filterSite: opts.filterSite,
         site: opts.site,
         actionName: opts.actionName,
         redactSecrets: opts.redactSecrets,
         excludeStaticAssets: opts.excludeStaticAssets,
         compileAll: opts.compileAll,
+        compileAllSites: isMultiSiteAllMode(),
         selectedRequestIds: Array.from(selectedRequestIds),
         excludedInteractionIds: Array.from(excludedInteractionIds),
         serverUrl,
@@ -517,7 +588,7 @@ els.btnCompile.addEventListener("click", async () => {
       .map(
         (m) => `<div class="manifest-card" data-mid="${escapeHtml(m.id)}">
           <div>
-            <div class="mono accent">${escapeHtml(resp.site)}.${escapeHtml(m.action_name)} <span class="pill-count">v${m.version}</span></div>
+            <div class="mono accent">${escapeHtml(m.site || resp.site)}.${escapeHtml(m.action_name)} <span class="pill-count">v${m.version}</span></div>
             <div class="sub" style="margin:3px 0 0;">Kind: <code>${escapeHtml(m.kind)}</code> · Side-effect: <code>${escapeHtml(m.side_effect)}</code> · Status: <b class="m-status">${escapeHtml(m.status)}</b></div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
@@ -528,8 +599,12 @@ els.btnCompile.addEventListener("click", async () => {
       )
       .join("");
 
+    const siteSummary =
+      resp.multiSite && Array.isArray(resp.sites)
+        ? `${resp.sites.length} site(s) (${resp.sites.join(", ")})`
+        : resp.site;
     showBanner(
-      `Compiled ${manifests.length} draft manifest(s) and ${resp.routeTemplates?.length || 0} route template(s) for ${resp.site}!`,
+      `Compiled ${manifests.length} draft manifest(s) and ${resp.routeTemplates?.length || 0} route template(s) for ${siteSummary}!`,
       "ok",
     );
     switchTab("compiled");

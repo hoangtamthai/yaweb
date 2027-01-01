@@ -17,6 +17,8 @@ import {
   buildTraceBundle,
   buildTraceZip,
   coalesceInteractions,
+  extractCapturedSites,
+  filterSessionBySite,
 } from "../src/lib/flow_normalizer.js";
 import { createZipBytes } from "../src/lib/zip_writer.js";
 
@@ -350,4 +352,170 @@ test("build script generates valid Chrome and Firefox MV3 bundles and packages",
 
   assert.ok(fs.existsSync(path.join(EXT_ROOT, "dist/yaweb-recorder-chrome.zip")));
   assert.ok(fs.existsSync(path.join(EXT_ROOT, "dist/yaweb-recorder-firefox.xpi")));
+});
+
+test("multi-site session extracts per-site summaries, supports site filtering, and embeds per-site sub-bundles in .trace.zip", async () => {
+  const multiSession = {
+    multiSite: true,
+    site: "shop.alpha.test",
+    startUrl: "https://shop.alpha.test/checkout",
+    endUrl: "https://pay.beta.test/confirm",
+    startedAt: "2027-01-01T23:00:00.000Z",
+    endedAt: "2027-01-01T23:01:00.000Z",
+    browser: "chrome",
+    captureMode: "cdp+pageHook",
+    pages: [
+      {
+        url: "https://shop.alpha.test/checkout",
+        site: "shop.alpha.test",
+        tabId: 10,
+        title: "Alpha Checkout",
+        capturedAt: "2027-01-01T23:00:01.000Z",
+        forms: [
+          {
+            id: "checkout-form",
+            action: "/api/orders",
+            method: "POST",
+            submitText: "Continue",
+            fields: [{ name: "sku", type: "text", value: "SKU-1", selector: "#sku" }],
+          },
+        ],
+        interactiveElements: [],
+      },
+      {
+        url: "https://pay.beta.test/confirm",
+        site: "pay.beta.test",
+        tabId: 11,
+        title: "Beta Payment",
+        capturedAt: "2027-01-01T23:00:30.000Z",
+        forms: [
+          {
+            id: "pay-form",
+            action: "/api/pay",
+            method: "POST",
+            submitText: "Pay Now",
+            fields: [{ name: "amount", type: "number", value: "49", selector: "#amount" }],
+          },
+        ],
+        interactiveElements: [],
+      },
+    ],
+    interactions: [
+      {
+        id: "s1",
+        action: "click",
+        site: "shop.alpha.test",
+        tabId: 10,
+        pageUrl: "https://shop.alpha.test/checkout",
+        locator: { strategy: "role", role: "button", name: "Continue" },
+      },
+      {
+        id: "s2",
+        action: "click",
+        site: "pay.beta.test",
+        tabId: 11,
+        pageUrl: "https://pay.beta.test/confirm",
+        locator: { strategy: "role", role: "button", name: "Pay Now" },
+      },
+    ],
+    requests: [
+      {
+        id: "r1",
+        source: "cdp",
+        tabId: 10,
+        site: "shop.alpha.test",
+        pageUrl: "https://shop.alpha.test/checkout",
+        method: "POST",
+        url: "https://api.alpha.test/orders",
+        resourceType: "fetch",
+        postData: { mimeType: "application/json", text: JSON.stringify({ sku: "SKU-1" }) },
+        responseMimeType: "application/json",
+        responseBody: JSON.stringify({ ok: true, order_id: "ord-1" }),
+        status: 201,
+        startedAtMs: 1700000010000,
+      },
+      {
+        id: "r2",
+        source: "cdp",
+        tabId: 11,
+        site: "pay.beta.test",
+        pageUrl: "https://pay.beta.test/confirm",
+        method: "POST",
+        url: "https://pay.beta.test/api/pay",
+        resourceType: "fetch",
+        postData: { mimeType: "application/json", text: JSON.stringify({ amount: 49 }) },
+        responseMimeType: "application/json",
+        responseBody: JSON.stringify({ ok: true, paid: true }),
+        status: 200,
+        startedAtMs: 1700000020000,
+      },
+    ],
+    verifyHints: [
+      { kind: "dom_selector_visible", selector: ".paid-ok", site: "pay.beta.test", pageUrl: "https://pay.beta.test/confirm" },
+    ],
+  };
+
+  const sites = extractCapturedSites(multiSession);
+  assert.deepEqual(
+    sites.map((s) => s.site),
+    ["shop.alpha.test", "pay.beta.test"],
+  );
+  assert.equal(sites[0].requests, 1);
+  assert.equal(sites[1].requests, 1);
+
+  // Per-site filtered view isolates beta cleanly
+  const betaScoped = filterSessionBySite(multiSession, "pay.beta.test");
+  assert.equal(betaScoped.pages.length, 1);
+  assert.equal(betaScoped.requests.length, 1);
+  assert.equal(betaScoped.requests[0].url, "https://pay.beta.test/api/pay");
+  assert.equal(betaScoped.interactions.length, 1);
+  assert.equal(betaScoped.verifyHints.length, 1);
+
+  const betaBundle = buildTraceBundle(multiSession, { filterSite: "pay.beta.test" });
+  assert.equal(betaBundle.metadata.site, "pay.beta.test");
+  assert.equal(betaBundle.metadata.multiSite, false);
+  assert.equal(betaBundle.har.log.entries.length, 1);
+  assert.equal(betaBundle.accessibility.forms.length, 1);
+
+  // Combined multi-site ZIP contains top-level combined files + per-site sub-bundles
+  const { zipBytes, bundle, filename } = await buildTraceZip(multiSession);
+  assert.match(filename, /^multi-site-2sites-/);
+  assert.equal(bundle.metadata.multiSite, true);
+  assert.deepEqual(bundle.metadata.sites, ["shop.alpha.test", "pay.beta.test"]);
+  assert.equal(bundle.har.log.entries.length, 2);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yaweb-multi-zip-"));
+  const zipPath = path.join(tmpDir, filename);
+  fs.writeFileSync(zipPath, zipBytes);
+  try {
+    const out = execFileSync(
+      "python3",
+      [
+        "-c",
+        `
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    assert zf.testzip() is None
+    names = zf.namelist()
+    # Top-level files come FIRST so single-trace compilers read them first
+    assert names[:4] == ["recording.har", "accessibility.json", "interactions.json", "metadata.json"], names[:4]
+    assert "sites/shop.alpha.test/recording.har" in names
+    assert "sites/pay.beta.test/recording.har" in names
+    meta = json.loads(zf.read("metadata.json"))
+    assert meta["multiSite"] is True
+    assert meta["sites"] == ["shop.alpha.test", "pay.beta.test"]
+    alpha_har = json.loads(zf.read("sites/shop.alpha.test/recording.har"))
+    beta_har = json.loads(zf.read("sites/pay.beta.test/recording.har"))
+    assert len(alpha_har["log"]["entries"]) == 1
+    assert len(beta_har["log"]["entries"]) == 1
+    print("MULTI_ZIP_OK")
+`,
+        zipPath,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(out, /MULTI_ZIP_OK/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -76,6 +76,12 @@ body {
   color: var(--fg2);
 }
 
+.header-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .status-pill {
   font-size: 10px;
   font-weight: 700;
@@ -84,6 +90,12 @@ body {
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--bg2);
+}
+
+.status-multi {
+  border-color: #38bdf880;
+  background: #38bdf822;
+  color: #7dd3fc;
 }
 
 .status-recording {
@@ -109,6 +121,60 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 10px;
+}
+
+.multi-site-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.multi-site-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.multi-site-title {
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.multi-site-sub {
+  font-size: 10.5px;
+  color: var(--fg2);
+}
+
+.sites-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.site-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.site-chip b {
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .field-grid {

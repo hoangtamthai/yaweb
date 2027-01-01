@@ -103,6 +103,14 @@ export async function getActiveTab() {
   return Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
 }
 
+export async function getAllHttpTabs() {
+  const tabs = await callApi(rootApi.tabs, "query", {});
+  if (!Array.isArray(tabs)) return [];
+  return tabs.filter(
+    (t) => t && t.id != null && typeof t.url === "string" && (t.url.startsWith("http://") || t.url.startsWith("https://")),
+  );
+}
+
 export async function getTab(tabId) {
   return callApi(rootApi.tabs, "get", tabId);
 }
@@ -140,6 +148,24 @@ export async function setBadge(text, color = "#e67c99") {
     }
   } catch {
     // Non-fatal badge update failure
+  }
+}
+
+/**
+ * Request host permissions for all http/https websites (required for multi-site recording,
+ * especially in Firefox MV3 where host_permissions are optional until granted).
+ */
+export async function ensureAllSitesPermission() {
+  if (!rootApi?.permissions?.contains || !rootApi?.permissions?.request) {
+    return true;
+  }
+  const allWeb = ["http://*/*", "https://*/*"];
+  try {
+    const hasAll = await callApi(rootApi.permissions, "contains", { origins: allWeb }).catch(() => false);
+    if (hasAll) return true;
+    return await callApi(rootApi.permissions, "request", { origins: allWeb }).catch(() => false);
+  } catch {
+    return false;
   }
 }
 

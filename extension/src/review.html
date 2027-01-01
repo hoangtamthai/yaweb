@@ -24,6 +24,18 @@
     </div>
 
     <div id="workspace" class="hidden">
+      <!-- Multi-Site Scope Bar -->
+      <section id="siteScopeBar" class="card scope-card hidden">
+        <div class="scope-head">
+          <div>
+            <strong>Captured Sites Scope</strong>
+            <span id="scopeSub" class="sub" style="margin:0 0 0 8px;">Select a site to inspect/export individually, or keep All Sites for a combined multi-site bundle &amp; batch compile.</span>
+          </div>
+          <span class="scope-badge">MULTI-SITE</span>
+        </div>
+        <div id="siteScopeChips" class="scope-chips"></div>
+      </section>
+
       <!-- Top Controls & Export Bar -->
       <section class="card controls-card">
         <div class="meta-grid">
@@ -71,7 +83,7 @@
         <div class="stat-card"><div class="stat-lbl">User Steps</div><div class="stat-val" id="sSteps">0</div></div>
         <div class="stat-card"><div class="stat-lbl">DOM Forms</div><div class="stat-val" id="sForms">0</div></div>
         <div class="stat-card"><div class="stat-lbl">Pages</div><div class="stat-val" id="sPages">0</div></div>
-        <div class="stat-card"><div class="stat-lbl">Verify Rules</div><div class="stat-val" id="sVerify">0</div></div>
+        <div class="stat-card"><div class="stat-lbl">Sites</div><div class="stat-val" id="sSites">0</div></div>
       </section>
 
       <!-- Tabs -->
@@ -101,9 +113,10 @@
                 <th style="width: 34px;"></th>
                 <th style="width: 72px;">Method</th>
                 <th style="width: 64px;">Status</th>
+                <th style="width: 150px;">Site</th>
                 <th>URL</th>
-                <th style="width: 140px;">MIME</th>
-                <th style="width: 70px;">Time</th>
+                <th style="width: 130px;">MIME</th>
+                <th style="width: 68px;">Time</th>
                 <th style="width: 90px;">Source</th>
               </tr>
             </thead>

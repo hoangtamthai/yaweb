@@ -15,8 +15,11 @@ Every recording produces a complete `.trace.zip` archive (plus standalone `.har`
 
 ### Network Capture Architecture (Chrome & Firefox)
 
-- **Chrome**: Uses `chrome.debugger` (CDP `Network` domain) when enabled for full DevTools-grade request/response bodies + headers, combined with a `MAIN`-world `fetch`/`XHR`/`sendBeacon` hook and `webRequest` so recording continues seamlessly even if CDP is turned off.
-- **Firefox**: Uses native `browser.webRequest.filterResponseData` to stream-capture full response bodies without any debugger infobar, combined with the `MAIN`-world `fetch`/`XHR` hook for step correlation.
+- **Single-Site vs. Multi-Site Toggle**: By default, recording locks onto the active tab. Flip **Across multiple sites & tabs** in the popup (before starting or live mid-recording) to capture user flows spanning multiple domains, OAuth/payment redirects, or multiple open browser tabs simultaneously.
+  - Combined exports include top-level `recording.har`, `accessibility.json`, `interactions.json`, and `metadata.json` (`multiSite: true`, `sites: [...]`) **plus** per-site sub-bundles under `sites/<domain>/...` inside `.trace.zip`.
+  - In **Flow Studio**, switch between **All Sites** (batch compile all captured sites to `yaweb` in one click) or any individual site chip to filter, export, or compile a single domain.
+- **Chrome**: Uses `chrome.debugger` (CDP `Network` domain) when enabled for full DevTools-grade request/response bodies + headers across tracked tabs, combined with a `MAIN`-world `fetch`/`XHR`/`sendBeacon` hook and `webRequest` so recording continues seamlessly even if CDP is turned off.
+- **Firefox**: Uses native `browser.webRequest.filterResponseData` to stream-capture full response bodies without any debugger infobar (requesting all-sites host permissions on toggle/start), combined with the `MAIN`-world `fetch`/`XHR` hook for step correlation.
 - **Privacy-First Redaction (ON by default)**: Redacts `Authorization` tokens (preserving scheme e.g. `Bearer [REDACTED]`), `Cookie` / `Set-Cookie` values (preserving cookie names e.g. `sid=[REDACTED]` so `yaweb` detects `cookie_vault` requirements!), `X-API-Key`, password inputs, and sensitive JSON/query fields.
 
 ## Build
